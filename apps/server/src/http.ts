@@ -95,8 +95,8 @@ const LOOPBACK_HOSTNAMES = new Set(["127.0.0.1", "::1", "localhost"]);
 const SVG_CONTENT_SECURITY_POLICY = "default-src 'none'; style-src 'unsafe-inline'; sandbox";
 // Opaque origin blocks cookies, storage and API access while allowing scripts.
 // Agent HTML can open without a click, so disallow blocking modals.
-// T4: scripts run, but the page can load nothing from, or send anything to, the network. Popups and
-// forms are off because either could carry data out in an address.
+// T4: scripts run, but cannot fetch from the network, open popups or submit forms, which could carry
+// data out. CSP does not stop a page navigating itself; the desktop's host rules block that.
 const HTML_CONTENT_SECURITY_POLICY =
   "sandbox allow-scripts allow-downloads; default-src 'self' 'unsafe-inline' 'unsafe-eval' data: blob:; form-action 'none'; base-uri 'none'";
 

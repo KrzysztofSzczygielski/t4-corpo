@@ -298,8 +298,7 @@ const makeHarness = Effect.fn("test.make_boot_service_harness")(function* (
                   : { PATH: environmentPath }),
                 ...(insideService
                   ? {
-                      T3_BOOT_SERVICE_UNIT:
-                        platform === "win32" ? "t4-task.xml" : "t4.service",
+                      T3_BOOT_SERVICE_UNIT: platform === "win32" ? "t4-task.xml" : "t4.service",
                     }
                   : {}),
                 ...(underSudo ? { SUDO_USER: "julius" } : {}),
@@ -1002,7 +1001,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
 
       expect(
         plan.unitPath.endsWith(
-          path.join("Library", "LaunchAgents", "com.t3tools.t4.service.plist"),
+          path.join("Library", "LaunchAgents", "local.t4.desktop.service.plist"),
         ),
       ).toBe(true);
       expect(yield* fs.readFileString(plan.unitPath)).toContain(
@@ -1041,7 +1040,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
       expect((yield* service.status).installed).toBe(false);
       expect(commands.some((command) => command.startsWith("systemctl "))).toBe(false);
       // launchd can take 90s to bootout; the runner's 60s default could let bootstrap race it.
-      expect(timeouts.get("launchctl bootout --wait gui/501/com.t3tools.t4.service")).toEqual(
+      expect(timeouts.get("launchctl bootout --wait gui/501/local.t4.desktop.service")).toEqual(
         Duration.seconds(120),
       );
     }),
@@ -1353,7 +1352,7 @@ it.layer(NodeServices.layer)("boot service install", (it) => {
     Effect.gen(function* () {
       const { service, control } = yield* makeHarness("darwin");
       yield* service.install();
-      control.failCommand = "launchctl bootout --wait gui/501/com.t3tools.t4.service";
+      control.failCommand = "launchctl bootout --wait gui/501/local.t4.desktop.service";
 
       yield* service.install();
       expect((yield* service.status).current).toBe(true);

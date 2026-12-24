@@ -1,3 +1,4 @@
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-fetch -- These are what the guard blocks.
 import * as NodeHttp from "node:http";
 import * as NodeHttp2 from "node:http2";
 import * as NodeHttps from "node:https";
@@ -38,7 +39,7 @@ describe("allowlist", () => {
   it("refuses network URLs but not local schemes", () => {
     expect(isEgressUrlAllowed("https://evil.test/?q=secret", list)).toBe(false);
     expect(isEgressUrlAllowed("wss://evil.test", list)).toBe(false);
-    expect(isEgressUrlAllowed("blob:t3code://app/1", list)).toBe(true);
+    expect(isEgressUrlAllowed("blob:t4://app/1", list)).toBe(true);
     expect(isEgressUrlAllowed("http://127.0.0.1:3773/", list)).toBe(true);
   });
 

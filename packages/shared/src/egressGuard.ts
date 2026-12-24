@@ -1,4 +1,5 @@
 // oxlint-disable effecttsgo/node-builtin-import -- Must be in place before any runtime opens a socket.
+// oxlint-disable effecttsgo/extends-native-error, effecttsgo/global-console -- Same reason.
 // oxlint-disable t3code/no-global-process-runtime -- Same: this runs before the Effect runtime.
 /**
  * T4: refuses connections to hosts outside the allowlist, for this process.

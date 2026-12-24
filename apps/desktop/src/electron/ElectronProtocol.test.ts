@@ -143,9 +143,7 @@ describe("ElectronProtocol", () => {
         assert.equal(yield* document(), "custom");
         yield* fs.remove(`${custom}/index.html`);
         assert.include(yield* document(), "Use bundled frontend");
-        const missing = yield* Effect.promise(() =>
-          handler!(new Request("t4://app/missing.js")),
-        );
+        const missing = yield* Effect.promise(() => handler!(new Request("t4://app/missing.js")));
         assert.equal(missing.status, 404);
         yield* frontend.restore;
         assert.equal(yield* document(), "bundled");
@@ -270,7 +268,7 @@ describe("ElectronProtocol", () => {
         Effect.gen(function* () {
           const protocol = yield* ElectronProtocol.ElectronProtocol;
           yield* protocol.registerDesktopProtocol({
-            scheme: "t3code-dev",
+            scheme: "t4-dev",
             custom: () => undefined,
             targetOrigin: new URL("http://127.0.0.1:3773/"),
             clerkFrontendApiHostname: "clerk.t3.codes",
@@ -300,18 +298,18 @@ describe("ElectronProtocol", () => {
           );
           assert.include(
             response.headers.get("content-security-policy") ?? "",
-            "img-src 'self' t3code-dev: blob: data: http://127.0.0.1:* http://localhost:*; ",
+            "img-src 'self' t4-dev: blob: data: http://127.0.0.1:* http://localhost:*; ",
           );
           assert.include(
             response.headers.get("content-security-policy") ?? "",
-            "font-src 'self' t3code-dev: data:",
+            "font-src 'self' t4-dev: data:",
           );
         }),
       );
 
       assert.deepEqual(
         handleMock.mock.calls.map((call) => call[0]),
-        ["t3code-dev"],
+        ["t4-dev"],
       );
       assert.equal(netFetchMock.mock.calls[0]?.[0], "http://127.0.0.1:3773/api/health?verbose=1");
       const forwardedHeaders = new Headers(netFetchMock.mock.calls[0]?.[1]?.headers);
@@ -319,7 +317,7 @@ describe("ElectronProtocol", () => {
       assert.isNull(forwardedHeaders.get("origin"));
       assert.isNull(forwardedHeaders.get("referer"));
       assert.isNull(forwardedHeaders.get("sec-fetch-site"));
-      assert.deepEqual(unhandleMock.mock.calls, [["t3code-dev"]]);
+      assert.deepEqual(unhandleMock.mock.calls, [["t4-dev"]]);
     }).pipe(Effect.provide(layerProtocol)),
   );
 });
