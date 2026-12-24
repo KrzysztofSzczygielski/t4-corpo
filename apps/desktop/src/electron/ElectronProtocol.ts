@@ -16,8 +16,8 @@ import { unavailableHtml } from "../window/DesktopFrontendPages.ts";
 import { proxyRequest } from "./FrontendServer.ts";
 
 export const DESKTOP_HOST = "app";
-const DESKTOP_PRODUCTION_SCHEME = "t3code";
-const DESKTOP_DEVELOPMENT_SCHEME = "t3code-dev";
+const DESKTOP_PRODUCTION_SCHEME = "t4";
+const DESKTOP_DEVELOPMENT_SCHEME = "t4-dev";
 
 export function getDesktopScheme(isDevelopment: boolean): string {
   return isDevelopment ? DESKTOP_DEVELOPMENT_SCHEME : DESKTOP_PRODUCTION_SCHEME;
@@ -70,33 +70,24 @@ export class ElectronProtocol extends Context.Service<
   }
 >()("@t3tools/desktop/electron/ElectronProtocol") {}
 
+// T4: the interface may only load its own files and talk to the server on this computer. Agent
+// output can contain any image address, so an open img-src would let it send data out.
+const LOOPBACK_HTTP = "http://127.0.0.1:* http://localhost:*";
+const LOOPBACK_WS = "ws://127.0.0.1:* ws://localhost:*";
+
 function makeDesktopContentSecurityPolicy(input: DesktopProtocolRegistrationInput): string {
-  const clerkOrigin = input.clerkFrontendApiHostname
-    ? `https://${input.clerkFrontendApiHostname}`
-    : undefined;
-  const scriptSources = [
-    "'self'",
-    "'unsafe-inline'",
-    "'wasm-unsafe-eval'",
-    ...(clerkOrigin ? [clerkOrigin] : []),
-    "https://challenges.cloudflare.com",
-  ];
-
-  // User-configured environment origins are unknown here, so allow supported network schemes.
-  // GLTFLoader fetches embedded textures through blob URLs.
-  const connectSources = ["'self'", "blob:", "http:", "https:", "ws:", "wss:"];
-
   return [
     "default-src 'self'",
-    `script-src ${scriptSources.join(" ")}`,
-    `connect-src ${connectSources.join(" ")}`,
-    `img-src 'self' ${input.scheme}: blob: data: http: https:`,
-    `media-src 'self' ${input.scheme}: blob: http: https:`,
+    "script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval'",
+    // GLTFLoader fetches embedded textures through blob URLs.
+    `connect-src 'self' blob: ${LOOPBACK_HTTP} ${LOOPBACK_WS}`,
+    `img-src 'self' ${input.scheme}: blob: data: ${LOOPBACK_HTTP}`,
+    `media-src 'self' ${input.scheme}: blob: ${LOOPBACK_HTTP}`,
     "style-src 'self' 'unsafe-inline'",
     `font-src 'self' ${input.scheme}: data:`,
     "worker-src 'self' blob:",
-    "frame-src 'self' blob: http: https:",
-    "object-src 'self' blob: http: https:",
+    `frame-src 'self' blob: ${LOOPBACK_HTTP}`,
+    `object-src 'self' blob: ${LOOPBACK_HTTP}`,
     "form-action 'self'",
   ].join("; ");
 }

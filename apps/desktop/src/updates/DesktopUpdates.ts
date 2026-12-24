@@ -378,7 +378,12 @@ function getAutoUpdateDisabledReason(args: {
   manualInstall: boolean;
   disabledByEnv: boolean;
   hasUpdateFeedConfig: boolean;
+  officialFeed: boolean;
 }): string | null {
+  // The upstream feed would replace T4 with T3 Code. Only an administrator's own feed is used.
+  if (args.officialFeed && args.policy.feedUrl === undefined) {
+    return "T4 does not update from the T3 Code release feed.";
+  }
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
   }
@@ -534,6 +539,7 @@ export const make = Effect.gen(function* () {
         disabledByEnv: config.disableAutoUpdate,
         hasUpdateFeedConfig:
           Option.isSome(appUpdateYmlConfig) || mockUpdates || policy.feedUrl !== undefined,
+        officialFeed,
       }),
     );
   });

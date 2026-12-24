@@ -1,3 +1,4 @@
+import "@t3tools/shared/installEgressGuard";
 import { enableCliCompileCache } from "./cliCompileCache.ts";
 
 // Packaged builds load this graph with require(esm): top-level await anywhere in it breaks them.

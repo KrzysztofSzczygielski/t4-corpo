@@ -582,6 +582,18 @@
       "types": "./src/orchestrationV2ManualContinuation.ts",
       "import": "./src/orchestrationV2ManualContinuation.ts"
     },
+    "./egressPolicy": {
+      "types": "./src/egressPolicy.ts",
+      "import": "./src/egressPolicy.ts"
+    },
+    "./egressGuard": {
+      "types": "./src/egressGuard.ts",
+      "import": "./src/egressGuard.ts"
+    },
+    "./installEgressGuard": {
+      "types": "./src/installEgressGuard.ts",
+      "import": "./src/installEgressGuard.ts"
+    },
     "./hostClassification": {
       "types": "./src/hostClassification.ts",
       "import": "./src/hostClassification.ts"

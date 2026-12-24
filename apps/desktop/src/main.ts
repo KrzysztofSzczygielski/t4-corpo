@@ -1,3 +1,5 @@
+import "@t3tools/shared/installEgressGuard";
+import "./app/applyEgressSwitches.ts";
 import * as MacPermissions from "./permissions/MacPermissions.ts";
 import { handleStdioError } from "./app/stdioErrors.ts";
 
