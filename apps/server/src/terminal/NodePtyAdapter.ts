@@ -11,6 +11,8 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as PtyAdapter from "@t3tools/shared/PtyAdapter";
 
+import { childNetworkEnv } from "../process/childNetworkBlock.ts";
+
 export class NodePtyModuleLoadError extends Schema.TaggedError<NodePtyModuleLoadError>()(
   "NodePtyModuleLoadError",
   {
@@ -360,7 +362,7 @@ const make = Effect.fn("NodePtyAdapter.make")(function* () {
             cwd: input.cwd,
             cols: input.cols,
             rows: input.rows,
-            env,
+            env: childNetworkEnv(env),
             name: "xterm-256color",
           });
           return { nativeProcess, process: new NodePtyProcess(nativeProcess, platform) };

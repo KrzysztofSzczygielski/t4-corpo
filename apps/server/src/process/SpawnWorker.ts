@@ -10,6 +10,8 @@ import { supportsEnvChdir } from "@t3tools/shared/envTrampoline";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 
+import { childNetworkEnv } from "./childNetworkBlock.ts";
+
 // Windows runs CreateProcess synchronously on the calling thread, and antivirus or a busy disk can
 // hold it for seconds; Linux's spawn waits for chdir and the PATH search, which a hung mount
 // stalls. Workers own the children, so only the worker waits.
@@ -362,7 +364,7 @@ class SpawnWorker {
       command,
       args: [...args],
       // A worker's process.env is a copy from when it started; children get the server's current one.
-      options: { ...rest, stdio, env: rest.env ?? { ...process.env } },
+      options: { ...rest, stdio, env: { ...childNetworkEnv(rest.env ?? process.env) } },
     });
     return child;
   }

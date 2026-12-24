@@ -1068,6 +1068,15 @@ const SETTINGS_SEARCH_ITEMS = [
     ],
   },
   {
+    id: "block-agent-network",
+    title: msg("Block network for agents"),
+    to: "/settings/general",
+    scope: "environment-defaults",
+    searchTerms: [
+      msg("firewall internet offline proxy git curl terminal unblock security privacy"),
+    ],
+  },
+  {
     id: "unpin-confirmation",
     title: msg("Unpin confirmation"),
     to: "/settings/general",

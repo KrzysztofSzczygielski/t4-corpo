@@ -657,6 +657,9 @@ export function useSettingsRestore(onRestored?: () => void) {
       ? [gt`Thread title instructions`]
       : []),
     ...getChangedBrowserSettingLabels(settings, messages),
+    ...(settings.blockAgentNetwork !== DEFAULT_UNIFIED_SETTINGS.blockAgentNetwork
+      ? [gt`Block network for agents`]
+      : []),
     ...(settings.enableAgentBrowserAccess !== DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess
       ? [gt`Agent browser access`]
       : []),
@@ -796,6 +799,7 @@ export function useSettingsRestore(onRestored?: () => void) {
       browserCustomSearchUrl: DEFAULT_UNIFIED_SETTINGS.browserCustomSearchUrl,
       browserAutoShowFloatingPreview: DEFAULT_UNIFIED_SETTINGS.browserAutoShowFloatingPreview,
       pullRequestLinksOpenInApp: DEFAULT_UNIFIED_SETTINGS.pullRequestLinksOpenInApp,
+      blockAgentNetwork: DEFAULT_UNIFIED_SETTINGS.blockAgentNetwork,
       enableAgentBrowserAccess: DEFAULT_UNIFIED_SETTINGS.enableAgentBrowserAccess,
     });
     setHiddenNavigationEntries([]);
@@ -877,6 +881,33 @@ export function GeneralSettingsPanel() {
 
   return (
     <SettingsPageContainer>
+      <SettingsSection id="agent-network" title={gt`Network`}>
+        <SettingsRow
+          serverScoped
+          settingKeys={["blockAgentNetwork"]}
+          {...setting("block-agent-network")}
+          description={gt`Agents, terminals and git can reach only this computer and hosts your administrator allows. Cloud agents such as Claude and Codex need this off. After turning it on, restart running agents. Programs that ignore proxy settings, such as Windows PowerShell 5.1 and ssh, can still connect.`}
+          resetAction={
+            settings.blockAgentNetwork !== DEFAULT_UNIFIED_SETTINGS.blockAgentNetwork ? (
+              <SettingResetButton
+                ariaLabel={gt`Reset network block to default`}
+                onClick={() =>
+                  updateSettings({ blockAgentNetwork: DEFAULT_UNIFIED_SETTINGS.blockAgentNetwork })
+                }
+              />
+            ) : null
+          }
+          control={
+            <ScopedSwitch
+              settingKeys={["blockAgentNetwork"]}
+              checked={settings.blockAgentNetwork}
+              onCheckedChange={(checked) => updateSettings({ blockAgentNetwork: Boolean(checked) })}
+              aria-label={gt`Block network for agents`}
+            />
+          }
+        />
+      </SettingsSection>
+
       <SettingsSection id="notifications" title={gt`Notifications`}>
         <NotificationSettings />
         <SettingsRow

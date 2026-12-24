@@ -26,6 +26,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Ref from "effect/Ref";
+import * as Stream from "effect/Stream";
 import * as Schema from "effect/Schema";
 
 import * as BackgroundPolicy from "./background/BackgroundPolicy.ts";
@@ -34,6 +35,7 @@ import * as ServiceLauncherClient from "./cloud/serviceLauncherClient.ts";
 import * as DeviceService from "./device/DeviceService.ts";
 import { flushCompileCache } from "./compileCache.ts";
 import * as Keybindings from "./keybindings.ts";
+import { setChildNetworkBlocked } from "./process/childNetworkBlock.ts";
 import * as ExternalLauncher from "./process/externalLauncher.ts";
 import * as EffectWorker from "./orchestration-v2/EffectWorker.ts";
 import * as LegacyV1ThreadImporter from "./orchestration-v2/legacy/LegacyV1ThreadImporter.ts";
@@ -578,6 +580,21 @@ const make = Effect.fn("serverRuntimeStartup.make")(function* (options?: Startup
           }),
         ),
       ),
+    );
+
+    // Subscribed first, so a change made while the settings are read is not lost.
+    const settingsChanges = yield* serverSettings.subscribeChanges;
+    yield* serverSettings.getSettings.pipe(
+      Effect.map((settings) => setChildNetworkBlocked(settings.blockAgentNetwork)),
+      Effect.catch((cause) =>
+        Effect.logWarning("could not read settings; agents stay off the network", { cause }),
+      ),
+    );
+    yield* settingsChanges.pipe(
+      Stream.runForEach((settings) =>
+        Effect.sync(() => setChildNetworkBlocked(settings.blockAgentNetwork)),
+      ),
+      Effect.forkScoped,
     );
 
     const welcomeBase = yield* resolveWelcomeBase;

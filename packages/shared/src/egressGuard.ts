@@ -2,11 +2,8 @@
 // oxlint-disable effecttsgo/extends-native-error, effecttsgo/global-console -- Same reason.
 // oxlint-disable t3code/no-global-process-runtime -- Same: this runs before the Effect runtime.
 /**
- * T4: refuses connections to hosts outside the allowlist, for this process.
- *
- * `fetch`, `node:http(s)`, HTTP/2 and WebSockets all open their connection through
- * `net.Socket.prototype.connect`, so one check there covers them. Child processes (git, the agent
- * and its shell) have their own sockets and are NOT covered; those need an OS firewall.
+ * T4: refuses this process's connections to hosts outside the allowlist. Child processes have
+ * their own sockets; the server's `process/childNetworkBlock.ts` handles those.
  */
 import * as NodeDgram from "node:dgram";
 import * as NodeFS from "node:fs";
@@ -56,6 +53,18 @@ function connectHost(args: ReadonlyArray<unknown>): string | null {
 }
 
 let active: EgressAllowlist | undefined;
+let unguardedConnect: ((...args: Array<unknown>) => NodeNet.Socket) | undefined;
+
+/**
+ * Opens a connection without the check above. Only for the proxy that serves child processes,
+ * which decides about each host itself.
+ */
+export function connectUnguarded(host: string, port: number): NodeNet.Socket {
+  const socket = new NodeNet.Socket();
+  return unguardedConnect === undefined
+    ? socket.connect({ host, port })
+    : unguardedConnect.call(socket, { host, port });
+}
 
 export function installEgressGuard(allowlist: EgressAllowlist = readEgressAllowlist()): void {
   const installed = active !== undefined;
@@ -67,6 +76,7 @@ export function installEgressGuard(allowlist: EgressAllowlist = readEgressAllowl
     connect: (...args: Array<unknown>) => NodeNet.Socket;
   };
   const connect = socket.connect;
+  unguardedConnect = connect;
   socket.connect = function (this: NodeNet.Socket, ...args) {
     const host = connectHost(args);
     if (host === null || allowed(host)) return connect.apply(this, args);
