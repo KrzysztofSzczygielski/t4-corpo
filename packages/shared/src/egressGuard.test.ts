@@ -80,10 +80,10 @@ describe("installed guard", () => {
   });
 
   it("blocks an HTTP/2 request", async () => {
-    // The session reports `connect` before it notices its socket is gone; the request must fail.
     const session = NodeHttp2.connect("https://example.com/");
-    session.on("error", () => undefined);
-    expect(await failure(session.request({ ":path": "/" }))).toBe(BLOCKED);
+    const request = failure(session.request({ ":path": "/" }));
+    expect(await failure(session)).toBe(BLOCKED);
+    expect(await request).not.toBe("");
   });
 
   it("blocks a WebSocket", async () => {

@@ -80,9 +80,11 @@ export function installEgressGuard(allowlist: EgressAllowlist = readEgressAllowl
   socket.connect = function (this: NodeNet.Socket, ...args) {
     const host = connectHost(args);
     if (host === null || allowed(host)) return connect.apply(this, args);
-    // Fail like an unreachable host, so callers take their normal error path.
-    this.destroy(new EgressBlockedError(host));
-    return this;
+    // Fail as a DNS lookup would. Destroying the socket here instead makes Node 24's `tls.connect`
+    // throw before its caller can listen for `error`, which ends the process.
+    const lookup = (_name: string, _options: unknown, done: (error: Error) => void) =>
+      process.nextTick(done, new EgressBlockedError(host));
+    return connect.call(this, { host: "blocked.invalid", port: 1, lookup });
   };
 
   const datagram = NodeDgram.Socket.prototype as unknown as {
