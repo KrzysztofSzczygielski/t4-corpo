@@ -51,7 +51,8 @@ import { m } from "../i18n/messages.ts";
 
 const DEFAULT_DESKTOP_BACKEND_PORT = 3773;
 const MAX_TCP_PORT = 65_535;
-const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1", "0.0.0.0", "::"] as const;
+// T4: loopback only. Probing every interface makes Windows Firewall ask about the app.
+const DESKTOP_BACKEND_PORT_PROBE_HOSTS = ["127.0.0.1"] as const;
 
 const LinuxDesktopSessionConfig = Config.all({
   current: Config.String("XDG_CURRENT_DESKTOP").pipe(Config.option),
