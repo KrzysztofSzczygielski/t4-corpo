@@ -1,27 +1,14 @@
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./assets/prod/t3-black-web-icon-192x192.png" width="80" height="80" alt="T3 Code logo" />
-  </a>
-</p>
+# T4 Corpo
 
-<h1 align="center">T3 Code</h1>
+> **Unofficial version.** T4 Corpo is an unofficial, modified version of [T3 Code](https://github.com/pingdotgg/t3code). It is not affiliated with, endorsed by, or maintained by T3 Tools, Inc.
 
-<p align="center">The open-source control plane for coding agents.</p>
+Original code: Copyright (c) 2026 T3 Tools Inc., under the [MIT License](./LICENSE). The T3 names and logos belong to T3 Tools, Inc.; see [TRADEMARK.md](./TRADEMARK.md).
 
-<p align="center">
-  <a href="https://t3.codes/download"><strong>Download</strong></a> ·
-  <a href="https://apps.apple.com/us/app/t3-code-remote-claude-more/id6787819824">iOS</a> ·
-  <a href="https://play.google.com/store/apps/details?id=com.t3tools.t3code">Android</a> ·
-  <a href="https://app.t3.codes">Web</a> ·
-  <a href="./docs/README.md">Docs</a> ·
-  <a href="https://discord.gg/jn4EGJjrvv">Discord</a>
-</p>
+What this version changes: connections only to this computer and to hosts an administrator lists, no telemetry, no cloud sign-in, no updates from T3 Code, and its own data folder. The agent and the commands it runs are not covered by the connection limit.
 
-<p align="center">
-  <a href="https://t3.codes">
-    <img src="./.github/readme/hero.webp" width="100%" alt="T3 Code on desktop with a finished Claude thread, next to the phone app asking to approve a command from Codex" />
-  </a>
-</p>
+The rest of this file is the original T3 Code README.
+
+---
 
 T3 Code runs the coding agents on your machine and gives them one fast interface. Start a thread at your desk, then approve the next step from your phone.
 

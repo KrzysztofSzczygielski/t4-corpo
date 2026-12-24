@@ -1160,10 +1160,10 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("onboarding setup first run getting started agents import projects")],
   },
   {
-    id: "privacy-policy",
-    title: msg("Privacy policy"),
+    id: "unofficial-version",
+    title: msg("Unofficial version"),
     to: "/settings/about",
-    searchTerms: [msg("Legal"), msg("telemetry analytics usage data tracking legal opt out")],
+    searchTerms: [msg("Legal"), msg("T3 Code T3 Tools author copyright MIT license")],
   },
   {
     id: "telemetry-export",
