@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vite-plus/test";
 
 import indexHtml from "../index.html?raw";
+import { readAppearanceModePreference } from "./hooks/useTheme";
 import {
   CUSTOM_THEMES_STORAGE_KEY,
   getThemeColorsForMode,
@@ -149,7 +150,16 @@ describe("index.html boot script", () => {
     storage: Record<string, string>;
     prefersDark: boolean;
   }> = [
-    { name: "no stored preference on a dark OS", storage: {}, prefersDark: true },
+    {
+      name: "an explicit system preference on a dark OS",
+      storage: { [THEME_STORAGE_KEY]: "system" },
+      prefersDark: true,
+    },
+    {
+      name: "an explicit system preference on a light OS",
+      storage: { [THEME_STORAGE_KEY]: "system" },
+      prefersDark: false,
+    },
     {
       name: "T3 Chat follows a dark OS",
       storage: { [THEME_STORAGE_KEY]: "t3-chat", [THEME_FOLLOW_SYSTEM_STORAGE_KEY]: "true" },
@@ -198,6 +208,19 @@ describe("index.html boot script", () => {
     const boot = runBootScript({ storage, prefersDark });
     expect(boot.isDark).toBe(runtimeResolvedAppearance(storage, prefersDark) === "dark");
   });
+
+  it.each([true, false])(
+    "starts dark on first run, whatever the OS prefers (%s)",
+    (prefersDark) => {
+      expect(runBootScript({ storage: {}, prefersDark }).isDark).toBe(true);
+      vi.stubGlobal("window", { localStorage: { getItem: () => null } });
+      try {
+        expect(readAppearanceModePreference("system")).toBe("dark");
+      } finally {
+        vi.unstubAllGlobals();
+      }
+    },
+  );
 
   it("keeps every built-in boot splash in sync with the real palettes", () => {
     for (const theme of [T3_CHAT_THEME, GROVE_THEME, OCEAN_THEME, EMBER_THEME, IRIS_THEME]) {

@@ -160,6 +160,19 @@ function isThemePreferenceMode(value: string | null): value is ThemePreferenceMo
   return value === "light" || value === "dark" || value === "system";
 }
 
+/** T4 starts dark until someone picks a theme. Keep in sync with the boot script in index.html. */
+function isFirstRun(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return (
+      window.localStorage.getItem(STORAGE_KEY) === null &&
+      window.localStorage.getItem(THEME_FOLLOW_SYSTEM_STORAGE_KEY) === null
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function readAppearanceModePreference(
   theme: Theme,
   onReadFailure?: () => void,
@@ -173,6 +186,7 @@ export function readAppearanceModePreference(
     }
   }
 
+  if (isFirstRun()) return "dark";
   if (readStoredFollowSystem(theme, onReadFailure)) return "system";
   return getThemePreferenceMode(theme) ?? "light";
 }

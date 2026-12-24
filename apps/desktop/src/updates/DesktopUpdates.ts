@@ -380,9 +380,9 @@ function getAutoUpdateDisabledReason(args: {
   hasUpdateFeedConfig: boolean;
   officialFeed: boolean;
 }): string | null {
-  // The upstream feed would replace T4 with T3 Code. Only an administrator's own feed is used.
+  // The upstream feed would replace T4 with T4 Corpo. Only an administrator's own feed is used.
   if (args.officialFeed && args.policy.feedUrl === undefined) {
-    return "T4 does not update from the T3 Code release feed.";
+    return "T4 does not update from the T4 Corpo release feed.";
   }
   if (args.policy.mode === "off") {
     return args.policy.message ?? "Updates are turned off on this machine.";
@@ -1641,7 +1641,7 @@ export const make = Effect.gen(function* () {
       if (Option.isSome(channelBlockedReason(nextChannel))) {
         return yield* new DesktopUpdateChannelManagedError({
           channel: nextChannel,
-          policyMessage: policy.message ?? "Your administrator manages T3 Code updates.",
+          policyMessage: policy.message ?? "Your administrator manages T4 Corpo updates.",
         });
       }
       // A background check holds the updater only briefly, so wait it out instead of refusing.
