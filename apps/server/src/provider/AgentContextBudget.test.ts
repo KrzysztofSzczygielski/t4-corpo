@@ -351,6 +351,7 @@ it.layer(layerAdvertisedTools)("AgentContextBudget", (it) => {
           ["request_secret", { "anthropic/alwaysLoad": true }],
           ["browser_task", { "anthropic/alwaysLoad": true }],
           ["send_to_user", { "anthropic/alwaysLoad": true }],
+          ["screen_task", { "anthropic/alwaysLoad": true }],
         ]);
       }),
   );

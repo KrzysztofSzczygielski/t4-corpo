@@ -71,6 +71,8 @@ const ScreenTaskTool = Tool.make("screen_task", {
   ],
 })
   .annotate(Tool.Title, "Show or do something on the screen")
+  // Seen only by name, it was taken for absent and the answer came from memory.
+  .annotate(Tool.Meta, { "anthropic/alwaysLoad": true })
   .annotate(Tool.OpenWorld, true)
   .annotate(Tool.Destructive, true)
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
