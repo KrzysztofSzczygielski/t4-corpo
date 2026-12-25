@@ -70,8 +70,8 @@ it.live.each([
   { client: "older", sent: {}, expected: { audioEncoding: "float32", partialText: true } },
   {
     client: "PCM16",
-    sent: { audioEncoding: "pcm16", partialText: false },
-    expected: { audioEncoding: "pcm16", partialText: false },
+    sent: { audioEncoding: "pcm16", partialText: false, before: "" },
+    expected: { audioEncoding: "pcm16", partialText: false, before: "" },
   },
 ] as const)("passes an $client client's audio choices to the stream", ({ sent, expected }) => {
   const stream: SpeechStream = {

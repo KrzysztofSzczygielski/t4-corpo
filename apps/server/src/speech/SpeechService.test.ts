@@ -565,9 +565,39 @@ it.effect("fits the words said after a move to the text in front of them", () =>
       text: "Um, the rest.",
       passages: [{ text: "Robert.", startsWithName: true }],
     });
-    expect(yield* stream.finish).toEqual({ passages: ["Bob."], text: "the rest." });
+    expect(yield* stream.finish).toEqual({ passages: ["Bob."], text: "The rest." });
     // One recording for several places cannot be transcribed as a whole.
     expect(native.transcribe).not.toHaveBeenCalled();
+  }).pipe(Effect.scoped, Effect.provide(layer));
+});
+
+it.effect.each([
+  { before: undefined, heard: "żeby było", written: "żeby było" },
+  { before: "", heard: "żeby było", written: "Żeby było" },
+  { before: "Gotowe. ", heard: "żeby było", written: "Żeby było" },
+  { before: "Zrób to, ", heard: "Żeby było", written: "żeby było" },
+  { before: "", heard: "npm install", written: "npm install" },
+])("writes the first words $heard after $before as $written", ({ before, heard, written }) => {
+  const { native, layer } = makeHarness();
+  return Effect.gen(function* () {
+    const speech = yield* SpeechService.SpeechService;
+    const stream = yield* speech.startStream(
+      {
+        ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
+        speechCustomWords: [{ term: "npm", aliases: [] }],
+      },
+      {
+        audioEncoding: "float32",
+        partialText: true,
+        ...(before === undefined ? {} : { before }),
+      },
+    );
+    native.feed.mockResolvedValueOnce({ revision: 1, text: { committed: "", tentative: heard } });
+    expect((yield* stream.feed(pcm())).text?.tentative).toBe(written);
+    native.finish.mockResolvedValueOnce({ text: heard });
+    expect(yield* stream.finish).toEqual({ text: written });
+    // The worker has nothing to move for them.
+    expect(native.finish).toHaveBeenCalledWith([]);
   }).pipe(Effect.scoped, Effect.provide(layer));
 });
 

@@ -55,6 +55,7 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
             .startStream(command.options, {
               audioEncoding: command.audioEncoding,
               partialText: command.partialText,
+              ...(command.before === undefined ? {} : { before: command.before }),
             })
             .pipe(Scope.provide(scope));
           yield* send({ type: "ready" });

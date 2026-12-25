@@ -417,6 +417,9 @@ export const SPEECH_STREAM_MAX_CONTEXT_CHARS = 200;
 export const SpeechAudioEncoding = Schema.Literals(["float32", "pcm16"]);
 export type SpeechAudioEncoding = typeof SpeechAudioEncoding.Type;
 
+/** The end of the text in front of a place, which the words said there may go on from. */
+const SpeechStreamPlace = Schema.String.check(Schema.isMaxLength(SPEECH_STREAM_MAX_CONTEXT_CHARS));
+
 export const SpeechStreamCommand = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("start"),
@@ -426,6 +429,8 @@ export const SpeechStreamCommand = Schema.Union([
     ),
     /** False acknowledges each chunk with `text: null`, for clients that show no live text. */
     partialText: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+    /** Like that of a `move`, for the first words. Left out, they are written as they are heard. */
+    before: Schema.optionalKey(SpeechStreamPlace),
   }),
   /**
    * The words in the audio after this go to another place, and those before it are a passage of
@@ -433,8 +438,7 @@ export const SpeechStreamCommand = Schema.Union([
    */
   Schema.Struct({
     type: Schema.Literal("move"),
-    /** The end of the text in front of the place, which the words there may go on from. */
-    before: Schema.String.check(Schema.isMaxLength(SPEECH_STREAM_MAX_CONTEXT_CHARS)),
+    before: SpeechStreamPlace,
   }),
   Schema.Struct({ type: Schema.Literal("finish") }),
 ]);

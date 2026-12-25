@@ -46,6 +46,7 @@ function connect(
     type: "start",
     options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
     ...wire,
+    ...(before === undefined ? {} : { before: before.slice(-200) }),
   });
   if (bufferedAudio) {
     stream.feed(bufferedAudio);
@@ -187,21 +188,16 @@ it("sends a move between the audio around it and keeps the words of both places 
   expect(onPassage.mock.calls).toEqual([["Jadę do Tomka."], ["Tomasza"]]);
 });
 
-it("tells the environment what is in front of the first words", async () => {
-  const { socket, stream, onText, onPassage } = connect(undefined, undefined, {}, "Jadę do ");
-  expect(socket.sent.map((command) => JSON.parse(command as string))).toEqual([
-    { type: "move", before: "Jadę do " },
-  ]);
-  stream.feed(new Float32Array([0.1]));
-  socket.receive({
-    type: "update",
-    revision: 1,
-    text: { committed: "", tentative: "domu" },
-    passages: [""],
-  });
-  expect(onText).toHaveBeenCalledTimes(1);
-  expect(onPassage).not.toHaveBeenCalled();
-  const final = stream.finish();
-  socket.receive({ type: "finished", text: "domu.", passages: ["too many"] });
-  await expect(final).rejects.toThrow("Unexpected speech stream response");
-});
+it.each(["", "x".repeat(300) + "Jadę do "])(
+  "tells the environment what is in front of the first words",
+  async (before) => {
+    // The start command is checked in `connect`.
+    const { socket, stream, onText } = connect(undefined, undefined, {}, before);
+    stream.feed(new Float32Array([0.1]));
+    socket.receive({ type: "update", revision: 1, text: { committed: "", tentative: "domu" } });
+    expect(onText).toHaveBeenCalledTimes(1);
+    const final = stream.finish();
+    socket.receive({ type: "finished", text: "domu.", passages: ["too many"] });
+    await expect(final).rejects.toThrow("Unexpected speech stream response");
+  },
+);

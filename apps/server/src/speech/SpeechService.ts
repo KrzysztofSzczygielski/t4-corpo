@@ -43,7 +43,7 @@ import {
 import { listNativeSpeechGpuDevices, loadNativeSpeechModel, type SpeechPassage } from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
-import { continueSentence } from "./speechPlace.ts";
+import { continueSentence, startSentence } from "./speechPlace.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 
@@ -164,6 +164,8 @@ export type SpeechStream = {
 export type SpeechStreamWire = {
   readonly audioEncoding: SpeechAudioEncoding;
   readonly partialText: boolean;
+  /** The text in front of the first words. Left out when the client does not tell. */
+  readonly before?: string;
 };
 const DEFAULT_STREAM_WIRE: SpeechStreamWire = { audioEncoding: "float32", partialText: true };
 
@@ -956,7 +958,9 @@ const make = Effect.gen(function* () {
     // with the moves in front of it.
     const received: { readonly pcm: Float32Array; readonly moves: readonly string[] }[] = [];
     // The open sentence in front of each place whose words are not finished, the oldest first.
-    const places = [""];
+    // Empty where one starts, undefined where that is not known.
+    const openSentence = (before: string) => (isSentenceOpen(before) ? before : "");
+    const places = [wire.before === undefined ? undefined : openSentence(wire.before)];
     let moves: string[] = [];
     // A restarted model reports every passage again, so only those after the last one are new.
     let finishedPassages: SpeechPassage[] = [];
@@ -1013,14 +1017,12 @@ const make = Effect.gen(function* () {
     const firstWord = (text: string) => text.trim().split(/[^\p{L}\p{M}\p{N}]/u, 1)[0]!;
     // The dictionary decides how its own words are written.
     const dictionaryStarts = new Set(customWords.map(firstWord));
-    const fitToPlace = (text: string, place: string | undefined, startsWithName?: boolean) =>
-      place
-        ? continueSentence(
-            text,
-            dictionaryStarts.has(firstWord(text)) || startsWithName,
-            finalLanguage(),
-          )
-        : text;
+    const fitToPlace = (text: string, place: string | undefined, startsWithName?: boolean) => {
+      if (place === undefined || dictionaryStarts.has(firstWord(text))) return text;
+      return place
+        ? continueSentence(text, startsWithName, finalLanguage())
+        : startSentence(text, finalLanguage());
+    };
     /** The words of the oldest unfinished place, ready to go into the text there. */
     const finalizePassage = Effect.fnUntraced(function* (passage: SpeechPassage) {
       const place = places.shift();
@@ -1119,8 +1121,7 @@ const make = Effect.gen(function* () {
       move: (before: string) =>
         Effect.sync(() => {
           moved = true;
-          // The end of the sentence in front of the place, when the words there go on with one.
-          const place = isSentenceOpen(before) ? before : "";
+          const place = openSentence(before);
           places.push(place);
           moves.push(place);
         }),

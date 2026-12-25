@@ -13,6 +13,7 @@ import * as Schema from "effect/Schema";
 import { encodeSpeechPcm16 } from "@t3tools/shared/speech";
 
 const decodeEvent = Schema.decodeUnknownSync(Schema.fromJsonString(SpeechStreamEvent));
+const endOf = (before: string) => before.slice(-SPEECH_STREAM_MAX_CONTEXT_CHARS);
 
 /** Audio stays bounded while the environment acknowledges a small send window. */
 export function openSpeechStream(input: {
@@ -54,7 +55,6 @@ export function openSpeechStream(input: {
   let revision = -1;
   // Until a move is answered, live text can still hold the words from before it.
   let unanswered = 0;
-  let isFirstPassage = input.before !== undefined;
   let timer: ReturnType<typeof setTimeout>;
   const cleanup = () => {
     clearTimeout(timer);
@@ -130,22 +130,13 @@ export function openSpeechStream(input: {
       armTimeout();
     }
   };
-  const move = (before: string) => {
-    unanswered += 1;
-    pending.push(
-      JSON.stringify({ type: "move", before: before.slice(-SPEECH_STREAM_MAX_CONTEXT_CHARS) }),
-    );
-  };
   const takePassages = (passages: readonly string[] = []) => {
     for (const passage of passages) {
       if (unanswered === 0) throw translatableError(msg("Unexpected speech stream response."));
       unanswered -= 1;
-      // Nothing was said before the first place, which only told the environment where it is.
-      if (isFirstPassage) isFirstPassage = false;
-      else input.onPassage?.(passage);
+      input.onPassage?.(passage);
     }
   };
-  if (input.before !== undefined) move(input.before);
   socket.addEventListener("open", () => {
     if (!input.canSend()) return fail(translatableError(msg("Voice consent was revoked.")));
     if (!closed)
@@ -155,6 +146,7 @@ export function openSpeechStream(input: {
           options: input.options,
           ...(input.audioEncoding === "pcm16" ? { audioEncoding: "pcm16" } : {}),
           ...(input.partialText === false ? { partialText: false } : {}),
+          ...(input.before === undefined ? {} : { before: endOf(input.before) }),
         }),
       );
   });
@@ -225,7 +217,8 @@ export function openSpeechStream(input: {
     move: (before: string) => {
       if (closed || finishing) return;
       // Sent with the audio after it, which is also what answers it.
-      move(before);
+      unanswered += 1;
+      pending.push(JSON.stringify({ type: "move", before: endOf(before) }));
     },
     finish: () => {
       finishing = true;

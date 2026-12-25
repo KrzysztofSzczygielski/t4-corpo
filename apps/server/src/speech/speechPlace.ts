@@ -14,3 +14,15 @@ export function continueSentence(
   if (startsWithName === undefined && (base === "de" || word === "I")) return text;
   return text.charAt(0).toLocaleLowerCase(base) + text.slice(1);
 }
+
+/**
+ * Some sentences are heard without the capital they start with. A word with its own spelling, like
+ * iPhone or mp3, keeps it, and Georgian has no such capitals.
+ */
+export function startSentence(text: string, language: string | undefined): string {
+  return text.replace(
+    /^([\s¿¡]*)((?!\p{Script=Georgian})\p{Ll})(?=[\p{Ll}\p{M}]*(?![\p{L}\p{M}\p{N}]))/u,
+    (_, before: string, letter: string) =>
+      before + letter.toLocaleUpperCase(language?.split(/[-_]/, 1)[0]?.toLowerCase()),
+  );
+}
