@@ -576,6 +576,10 @@ export const ClaudeDriver: ProviderDriver<ClaudeSettings, ClaudeDriverEnv, Path.
       orchestrationAdapter,
       textGeneration,
       investigatesCheckout: true,
+      helperCli: {
+        binaryPath: effectiveConfig.binaryPath || "claude",
+        environment: yield* makeClaudeEnvironment(effectiveConfig, processEnv),
+      },
       consumeResetCredit,
       auth,
     } satisfies ProviderInstance;

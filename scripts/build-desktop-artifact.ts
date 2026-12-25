@@ -1120,6 +1120,9 @@ export const DESKTOP_EXTRA_RESOURCES = [
     to: "resource-monitor",
   },
 ] as const;
+export const WINDOWS_SCREEN_HELPER_EXTRA_RESOURCES = [
+  { from: "apps/desktop/prod-resources/screen-helper", to: "screen-helper" },
+] as const;
 export const LINUX_CAPTURE_EXTRA_RESOURCES = [
   {
     from: "apps/desktop/prod-resources/hyprland-capture",
@@ -2549,6 +2552,45 @@ export const stageResourceMonitor = Effect.fn("stageResourceMonitor")(function* 
   }
 });
 
+/** Builds the Windows program that draws on and operates other programs' windows. Needs the .NET 10 SDK. */
+export const stageScreenHelper = Effect.fn("stageScreenHelper")(function* (input: {
+  readonly repoRoot: string;
+  readonly stageResourcesDir: string;
+  readonly platform: typeof BuildPlatform.Type;
+  readonly arch: typeof BuildArch.Type;
+  readonly verbose: boolean;
+}) {
+  if (input.platform !== "win") return;
+  const fs = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
+  const source = path.join(input.repoRoot, "native/screen-helper");
+  const destination = path.join(input.stageResourcesDir, "screen-helper");
+  yield* fs.makeDirectory(destination, { recursive: true });
+  yield* runCommand(
+    ChildProcess.make(
+      "dotnet",
+      [
+        "publish",
+        "src/T4.ScreenHelper",
+        "-c",
+        "Release",
+        "-r",
+        `win-${input.arch}`,
+        "--artifacts-path",
+        ".artifacts",
+        "-p:DebugType=none",
+        "-o",
+        destination,
+      ],
+      { cwd: source },
+    ),
+    { label: "dotnet publish screen helper", verbose: input.verbose },
+  );
+  for (const notice of ["LICENSE", "THIRD_PARTY_NOTICES.md"]) {
+    yield* fs.copyFile(path.join(source, notice), path.join(destination, notice));
+  }
+});
+
 export const stageBrowserSecret = Effect.fn("stageBrowserSecret")(function* (input: {
   readonly repoRoot: string;
   readonly stageResourcesDir: string;
@@ -2974,6 +3016,7 @@ export const createBuildConfig = Effect.fn("createBuildConfig")(function* (
       ...(platform === "linux" ? LINUX_BROWSER_SECRET_EXTRA_RESOURCES : []),
       ...(platform === "mac" ? MAC_APPLE_SPEECH_EXTRA_RESOURCES : []),
       ...(platform === "win" ? WINDOWS_SERVER_EXTRA_RESOURCES : []),
+      ...(platform === "win" ? WINDOWS_SCREEN_HELPER_EXTRA_RESOURCES : []),
       ...(platform === "win" && wslRuntimeBundled ? WSL_RUNTIME_EXTRA_RESOURCES : []),
     ],
   };
@@ -4115,6 +4158,13 @@ const buildDesktopArtifactUnlocked = Effect.fn("buildDesktopArtifactUnlocked")(f
         verbose: options.verbose,
       });
   }
+  yield* stageScreenHelper({
+    repoRoot,
+    stageResourcesDir,
+    platform: options.platform,
+    arch: options.arch,
+    verbose: options.verbose,
+  });
   yield* stageBrowserSecret({
     repoRoot,
     stageResourcesDir,

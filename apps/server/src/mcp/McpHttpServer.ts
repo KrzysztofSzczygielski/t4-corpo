@@ -81,6 +81,10 @@ import {
 import * as OrchestratorMcpService from "./OrchestratorMcpService.ts";
 import { PreviewControlsToolkit } from "./toolkits/previewControls/tools.ts";
 import * as PreviewControlsHandlers from "./toolkits/previewControls/handlers.ts";
+import * as HelperModel from "../helper/HelperModel.ts";
+import * as ScreenHelper from "../helper/ScreenHelper.ts";
+import * as HelperHandlers from "./toolkits/helper/handlers.ts";
+import { BrowserHelperToolkit, ScreenHelperToolkit } from "./toolkits/helper/tools.ts";
 import * as FeedbackHandlers from "./toolkits/feedback/handlers.ts";
 import { FeedbackToolkit } from "./toolkits/feedback/tools.ts";
 import * as Feedback from "../feedback/FeedbackService.ts";
@@ -1644,6 +1648,28 @@ const layerPreviewControlsRegistration = servedToolkitRegistration(
   PreviewControlsHandlers.layer,
 );
 
+export const layerBrowserHelperToolkit = servedToolkitRegistration(
+  BrowserHelperToolkit,
+  HelperHandlers.layerBrowser,
+);
+
+export const layerScreenHelperToolkit = servedToolkitRegistration(
+  ScreenHelperToolkit,
+  HelperHandlers.layerScreen,
+);
+
+// The screen helper is a Windows program; agents elsewhere never see its tool.
+const layerHelperToolkits = Layer.mergeAll(
+  layerBrowserHelperToolkit,
+  Layer.unwrap(
+    Effect.map(ScreenHelper.findExecutable, (executable) =>
+      Option.isSome(executable)
+        ? layerScreenHelperToolkit.pipe(Layer.provide(ScreenHelper.layer(executable.value)))
+        : Layer.empty,
+    ),
+  ),
+).pipe(Layer.provide(HelperModel.layer));
+
 const layerEnvironmentToolkit = servedToolkitRegistration(
   EnvironmentToolkit,
   EnvironmentHandlers.layer,
@@ -1750,6 +1776,7 @@ export const layerTools = Layer.mergeAll(
   layerThemeToolkit,
   layerHomeWidgetToolkit,
   layerPreviewControlsRegistration,
+  layerHelperToolkits,
   layerWorktreeToolkitRegistration,
   layerPullRequestsToolkit,
   layerIssuesToolkit,

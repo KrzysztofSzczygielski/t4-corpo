@@ -77,6 +77,8 @@ export interface ProviderInstance {
   readonly textGeneration: ProviderTextGeneration;
   /** Its text generation can investigate a checkout read-only, which review guides need. */
   readonly investigatesCheckout?: boolean;
+  /** Its CLI can run T4 Corpo's small helpers: `claude`, with this instance's sign-in. */
+  readonly helperCli?: { readonly binaryPath: string; readonly environment: NodeJS.ProcessEnv };
   readonly auth?: ProviderAuthController;
   /** When the login's allowance is narrower than the session credential binding. */
   readonly usageLimitKey?: string;

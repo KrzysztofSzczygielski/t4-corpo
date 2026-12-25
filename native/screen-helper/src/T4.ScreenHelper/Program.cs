@@ -1,0 +1,268 @@
+using System.Diagnostics;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using System.Text.Json.Serialization;
+using System.Windows;
+using System.Windows.Threading;
+using Hyperglide;
+using Hyperglide.Backends;
+using Hyperglide.Bar;
+using Hyperglide.Core;
+using Hyperglide.Platform;
+namespace T4.ScreenHelper;
+
+/// <param name="Mode">"show" only draws; "do" also clicks and types.</param>
+/// <param name="App">The app to bring to the front first. Null: the last one used before T4 Corpo.</param>
+/// <param name="CallerPids">T4 Corpo's own processes, whose windows are never the subject.</param>
+internal sealed record Request(string Task, string Mode, string? App, string ClaudePath, string Model, string WorkingDirectory, int[]? CallerPids);
+
+internal sealed record Reply(string Status, string Answer, string? Window, int InputTokens, int CachedTokens, int OutputTokens, int Actions);
+
+[JsonSourceGenerationOptions(PropertyNamingPolicy = JsonKnownNamingPolicy.CamelCase, DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull)]
+[JsonSerializable(typeof(Request)), JsonSerializable(typeof(Reply))]
+internal sealed partial class Wire : JsonSerializerContext;
+
+/// <summary>One task per process: a request on standard input, a reply line on standard output. Drawings stay for a while after the
+/// reply; T4 Corpo ends the process sooner when the next task starts.</summary>
+internal static class Program
+{
+    private static readonly TimeSpan TaskLimit = TimeSpan.FromSeconds(150), DrawingsStay = TimeSpan.FromSeconds(90);
+
+    [STAThread]
+    private static int Main()
+    {
+        using var output = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true };
+        using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
+        Request request;
+        try { request = JsonSerializer.Deserialize(input.ReadLine() ?? "", Wire.Default.Request) ?? throw new JsonException("no request"); }
+        catch (JsonException e) { output.WriteLine(JsonSerializer.Serialize(new Reply("stuck", e.Message, null, 0, 0, 0, 0), Wire.Default.Reply)); return 2; }
+
+        // Everything runs on one dispatcher, as in Hyperglide itself.
+        var ui = Dispatcher.CurrentDispatcher;
+        SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(ui));
+        ui.BeginInvoke(async () =>
+        {
+            void Answer(Reply reply) => output.WriteLine(JsonSerializer.Serialize(reply, Wire.Default.Reply));
+            try { await new Job(request).RunAsync(Answer, DrawingsStay, TaskLimit); }
+            catch (Exception e) { Answer(new("stuck", e.Message, null, 0, 0, 0, 0)); }
+            ui.InvokeShutdown();
+        });
+        Dispatcher.Run();
+        return 0;
+    }
+}
+
+internal sealed class Job(Request request) : IAgentUI
+{
+    private const string ShowRules = """
+
+
+        # This task
+        You explain by drawing. Only `arrow`, `box`, `circle`, `highlight`, `note`, `draw`, `clear`, `say`, `look` and `done` work; you can't click, type or open anything. Mark every control the user needs, in the order they use them, each with a caption of 1–5 words. If a step is behind a menu or on another page, mark the control that leads there and tell the rest with `say`. End with one `say` that sums up the steps, then `done`. Write in the language of the task.
+        """;
+    private const string DoRules = """
+
+
+        # This task
+        Another assistant passes on what the user wants. End with one `say` that gives the result or what is left to do, in the language of the task, then `done`. In Calculator type the whole sum at once, such as `type "125*8="`, after `key esc`.
+        """;
+
+    private readonly bool showOnly = request.Mode != "do";
+    private readonly List<string> said = [];
+    private string? error, declined;
+    private int inputTokens, cachedTokens, outputTokens;
+
+    public async Task RunAsync(Action<Reply> answer, TimeSpan drawingsStay, TimeSpan limit)
+    {
+        // Nothing is saved: these settings live only in this process.
+        var settings = new AppSettings { KeepAnnotations = true, DismissOnMouseMove = false };
+        using var tracker = new ForegroundTracker();
+        using var perception = new PerceptionEngine(settings, tracker);
+        if (!await BringForwardAsync())
+        {
+            answer(Make("stuck", error ?? $"Could not bring {request.App ?? "another window"} to the front.", 0));
+            return;
+        }
+        await Task.Delay(300);
+        var window = ForegroundTracker.FrontApp?.Name;
+        var prompt = SystemPrompt.Build("", false) + (showOnly ? ShowRules : DoRules);
+        // T4 Corpo's default is the bare name; then, and for npm's script, Hyperglide finds the program itself.
+        var claude = request.ClaudePath is "claude" ? "" : request.ClaudePath;
+        var frozen = new AgentSettings { Model = request.Model, Effort = "low", MaxStepsPerTask = 20, InstantCommands = false, ClaudePath = claude };
+        if (ClaudeCLI.MakeLaunchConfig(frozen, prompt) is not { } launch) { answer(Make("stuck", "Claude Code was not found.", 0)); return; }
+        launch = launch with { WorkingDirectory = request.WorkingDirectory };
+        var session = new Counting(new ClaudeSession(() => launch, false), Count);
+        using var overlay = new Overlay(settings, new StudioMode(settings));
+        var executor = new Limited(new ActionExecutor(perception, overlay, settings, tracker), showOnly);
+        var agent = new AgentController(session, perception, executor, this, () => frozen, _ => launch) { LocateCli = _ => Task.FromResult(true) };
+        using var activity = new UserActivityMonitor();
+        bool stopped = false, dismissed = false, busy = false;
+        activity.OnDoubleEscape = () => { dismissed = true; if (agent.Phase.IsBusy) { stopped = true; agent.Stop(); } };
+        // Drawing needs no quiet mouse; clicking does.
+        activity.OnUserTakeover = () => { if (!showOnly && agent.Phase.IsBusy) { stopped = true; agent.Stop(); } };
+        activity.Start();
+        agent.OnPhaseChange = p => { busy |= p.IsBusy; activity.AgentActive = p.IsBusy; };
+        var clock = Stopwatch.StartNew();
+        try
+        {
+            perception.NoteTaskStarted();
+            agent.Submit(request.Task, InputSource.Typed);
+            while (clock.Elapsed < limit)
+            {
+                await Task.Delay(40);
+                if (!agent.Phase.IsBusy && (busy || agent.Phase.Kind == AgentPhaseKind.Error)) break;
+            }
+            bool late = agent.Phase.IsBusy;
+            if (late) agent.Stop();
+            var text = string.Join("\n", said);
+            answer((late, stopped, declined, agent.Phase) switch
+            {
+                (true, _, _, _) => Make("stuck", "It took too long. " + text, executor.Performed, window),
+                (_, true, _, _) => Make("stopped", "The user stopped it. " + text, executor.Performed, window),
+                (_, _, { } what, _) => Make("declined", "The user declined: " + what, executor.Performed, window),
+                (_, _, _, { Kind: AgentPhaseKind.Error, Message: var message }) => Make("stuck", message ?? error ?? "It failed.", executor.Performed, window),
+                _ => Make("done", text, executor.Performed, window),
+            });
+        }
+        finally { session.Shutdown(); perception.StopCapture(); }
+        if (!overlay.HasAnnotations) return;
+        // The hints belong to this window: they go when the user leaves it, presses Escape twice, or after a while.
+        var app = ForegroundTracker.FrontApp?.Pid;
+        clock.Restart();
+        while (!dismissed && clock.Elapsed < drawingsStay && (ForegroundTracker.FrontApp?.Pid is not { } now || now == app)) await Task.Delay(150);
+    }
+
+    private Reply Make(string status, string answer, int actions, string? window = null) =>
+        new(status, answer.Trim(), window, inputTokens, cachedTokens, outputTokens, actions);
+
+    private void Count(TurnResult t)
+    {
+        inputTokens += (t.InputTokens ?? 0) + (t.CacheCreationTokens ?? 0);
+        cachedTokens += t.CacheReadTokens ?? 0;
+        outputTokens += t.OutputTokens ?? 0;
+    }
+
+    /// <summary>The user wrote in T4 Corpo, so its window is in front, never the one they ask about.</summary>
+    private async Task<bool> BringForwardAsync()
+    {
+        if (request.App is { Length: > 0 } app)
+        {
+            // Only programs by name: a path or an address could start anything.
+            if (app.IndexOfAny(['\\', '/', ':', '"', '|', '<', '>', '&']) >= 0) { error = "`app` must be a program's name."; return false; }
+            try
+            {
+                var opened = await new AppLauncher().OpenAsync(app, _ => throw new OperationCanceledException("needs a confirmation"), CancellationToken.None);
+                for (int i = 0; i < 40; i++)
+                {
+                    if (ForegroundTracker.FrontApp is { } front && !IsCaller(front.Pid)) return true;
+                    await Task.Delay(50);
+                }
+                error = opened.Message;
+                return false;
+            }
+            catch (Exception e) { error = e.Message; return false; }
+        }
+        if (ForegroundTracker.FrontApp is { } current && !IsCaller(current.Pid)) return true;
+        return Desktop.FirstWindow(pid => pid != Environment.ProcessId && !IsCaller(pid)) is { } window
+            && await WindowActivator.ActivateAsync(window, TimeSpan.FromSeconds(2), CancellationToken.None);
+    }
+
+    private bool IsCaller(int pid) => request.CallerPids?.Contains(pid) == true;
+
+    public void AgentPhaseChanged(AgentPhase phase) { }
+    public void AgentActivity(string? text) { }
+    public void AgentSaid(string text) => said.Add(text);
+    public void AgentError(string text) => error = text;
+    public void AgentMetrics(TurnMetrics metrics) { }
+    public void AgentTaskStarted(string instruction) { }
+    /// <summary>Only a person answers this, in a window of its own; "No" is the default.</summary>
+    public Task<bool> AgentConfirmAsync(string question)
+    {
+        bool yes = MessageBox.Show(question, "T4 Corpo", MessageBoxButton.YesNo, MessageBoxImage.Warning, MessageBoxResult.No, MessageBoxOptions.DefaultDesktopOnly) == MessageBoxResult.Yes;
+        if (!yes) declined = question;
+        return Task.FromResult(yes);
+    }
+}
+
+/// <summary>Refuses everything but drawing and talking while the task is only to show.</summary>
+internal sealed class Limited : IActionExecuting, IActionExecutorDelegate
+{
+    private readonly IActionExecuting inner;
+    private readonly bool showOnly;
+    private readonly List<string> refused = [];
+    public int Performed { get; private set; }
+    public IActionExecutorDelegate? Delegate { get; set; }
+    public Limited(IActionExecuting inner, bool showOnly) { (this.inner, this.showOnly) = (inner, showOnly); inner.Delegate = this; }
+
+    public bool IsPaused { get => inner.IsPaused; set => inner.IsPaused = value; }
+    public bool IsIdle => inner.IsIdle;
+    public int? OpenedAppPid => inner.OpenedAppPid;
+    public void Enqueue(AgentAction action)
+    {
+        if (!showOnly || action is AgentAction.Annotate or AgentAction.ClearAnnotations or AgentAction.Say or AgentAction.Look or AgentAction.Wait or AgentAction.Done) inner.Enqueue(action);
+        else if (refused.Count == 0) refused.Add("Only drawing and say work in this task.");
+    }
+    public Task DrainAsync() => inner.DrainAsync();
+    public void CancelAll() => inner.CancelAll();
+    public IReadOnlyList<string> TakeFeedback()
+    {
+        IReadOnlyList<string> all = [.. inner.TakeFeedback(), .. refused];
+        refused.Clear();
+        return all;
+    }
+    public void TaskEnded() => inner.TaskEnded();
+    public void ExecutorWillPerform(AgentAction action, string description) { Performed++; Delegate?.ExecutorWillPerform(action, description); }
+    public void ExecutorDidFail(AgentAction action, string error) => Delegate?.ExecutorDidFail(action, error);
+    public Task<bool> ExecutorNeedsConfirmationAsync(string message) => Delegate?.ExecutorNeedsConfirmationAsync(message) ?? Task.FromResult(false);
+    public void ExecutorDidSay(string text) => Delegate?.ExecutorDidSay(text);
+}
+
+internal static partial class Desktop
+{
+    [LibraryImport("user32.dll")] private static partial nint GetTopWindow(nint parent);
+    [LibraryImport("user32.dll")] private static partial nint GetWindow(nint window, uint which);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool IsWindowVisible(nint window);
+    [LibraryImport("user32.dll")] [return: MarshalAs(UnmanagedType.Bool)] private static partial bool IsIconic(nint window);
+    [LibraryImport("user32.dll")] private static partial int GetWindowTextLengthW(nint window);
+    [LibraryImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] private static partial nint GetWindowLong(nint window, int index);
+    [LibraryImport("user32.dll")] private static partial uint GetWindowThreadProcessId(nint window, out int pid);
+    [LibraryImport("dwmapi.dll")] private static partial int DwmGetWindowAttribute(nint window, int attribute, out int value, int size);
+
+    /// <summary>The frontmost ordinary window of a process that passes, in the order they were last used.</summary>
+    public static nint? FirstWindow(Func<int, bool> accept)
+    {
+        const uint next = 2;
+        const int toolWindow = 0x80, cloaked = 14;
+        for (var h = GetTopWindow(0); h != 0; h = GetWindow(h, next))
+        {
+            if (!IsWindowVisible(h) || IsIconic(h) || GetWindowTextLengthW(h) == 0 || ((long)GetWindowLong(h, -20) & toolWindow) != 0) continue;
+            if (DwmGetWindowAttribute(h, cloaked, out int hidden, sizeof(int)) == 0 && hidden != 0) continue;
+            GetWindowThreadProcessId(h, out int pid);
+            if (accept(pid)) return h;
+        }
+        return null;
+    }
+}
+
+/// <summary>Passes a session through and adds up what each turn cost.</summary>
+internal sealed class Counting : IModelSession
+{
+    private readonly IModelSession inner;
+    public Counting(IModelSession inner, Action<TurnResult> count)
+    {
+        this.inner = inner;
+        inner.EventHandler = e => { if (e is ModelEvent.Result r) count(r.Turn); EventHandler?.Invoke(e); };
+        inner.TerminationHandler = reason => TerminationHandler?.Invoke(reason);
+    }
+    public Action<ModelEvent>? EventHandler { get; set; }
+    public Action<string?>? TerminationHandler { get; set; }
+    public bool IsRunning => inner.IsRunning;
+    public void Start() => inner.Start();
+    public void Send(string text, byte[]? imageJpeg, MessagePriority? priority) => inner.Send(text, imageJpeg, priority);
+    public void Interrupt() => inner.Interrupt();
+    public void Restart(ModelLaunchConfig? config) => inner.Restart(config);
+    public void Shutdown() => inner.Shutdown();
+    public bool KeepsEarlierScreens => inner.KeepsEarlierScreens;
+    public bool AccountMayHaveChanged => inner.AccountMayHaveChanged;
+    public bool AccountHasChanged => inner.AccountHasChanged;
+}
