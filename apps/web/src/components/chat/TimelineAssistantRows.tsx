@@ -1,4 +1,5 @@
 import { ReadAloudButton, toastReadAloudError } from "./ReadAloudButton";
+import { ReadAloudAhead, WRITTEN_OPENING_CHARS } from "../../speech/readAloudAhead";
 import {
   clearReadAloudHover,
   hoverReadAloudWord,
@@ -116,6 +117,13 @@ export function AssistantTimelineRow({ row }: { row: Extract<TimelineRow, { kind
           <div className="mt-1.5 flex">
             <AssistantStatusBadge status="interrupted" />
           </div>
+        ) : null}
+        {row.message.streaming ? (
+          <ReadAloudAhead
+            id={readAloudId}
+            text={text.slice(0, WRITTEN_OPENING_CHARS)}
+            writtenAt={row.message.createdAt}
+          />
         ) : null}
         {row.showAssistantMeta ? (
           <AssistantMessageMeta
@@ -299,7 +307,11 @@ function AssistantMessageMeta({
         <AssistantReplyButton message={message} itemId={projectedItem.sourceItemId} />
       ) : null}
       {!copyStreaming && message.text?.trim() && (
-        <ReadAloudButton id={`${ctx.routeThreadKey}:${message.id}`} text={message.text} />
+        <ReadAloudButton
+          id={`${ctx.routeThreadKey}:${message.id}`}
+          text={message.text}
+          writtenAt={message.updatedAt}
+        />
       )}
       {!message.streaming && (
         <SharedTooltipTrigger

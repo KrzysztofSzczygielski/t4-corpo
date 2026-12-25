@@ -562,6 +562,8 @@ export interface ReadAloudPosition {
     readonly first: ReadAloudCue | null;
     readonly last: ReadAloudCue | null;
   };
+  /** The outermost shown words of the sentence being read; their occurrences count in the block. */
+  readonly sentence: Pick<ReadAloudPosition["block"], "first" | "last">;
   /** `cue` is null for a word spoken for a formula, which renderers show as math. */
   readonly word: {
     readonly start: number;
@@ -576,9 +578,27 @@ const occurrences = (text: string, find: string) => {
   return count;
 };
 
-const blockEdges = new WeakMap<ReadAloudBlock, ReadAloudPosition["block"]>();
+// A full stop before a small letter belongs to an abbreviation or a number, as in "np. dziś".
+const SENTENCE_BREAK =
+  /[!?؟]["'”’»)\]]*\s+|[.…۔।॥]["'”’»)\]]*\s+(?!\p{Ll})|[。！？]["'”’）」』]*\s*|\n/gu;
 
-/** The block and word at a spoken range, or null when the range has no markdown source. */
+/** The sentences of a block's spoken text, as offsets in it. */
+function blockSentences(text: string): ReadAloudTextRange[] {
+  const starts = [0];
+  for (const end of text.matchAll(SENTENCE_BREAK)) {
+    const start = end.index + end[0].length;
+    if (start < text.length) starts.push(start);
+  }
+  return starts.map((start, index) => ({ start, end: starts[index + 1] ?? text.length }));
+}
+
+type BlockEdges = {
+  readonly block: ReadAloudPosition["block"];
+  readonly sentences: ReadonlyArray<ReadAloudTextRange & { edges?: ReadAloudPosition["sentence"] }>;
+};
+const blockEdges = new WeakMap<ReadAloudBlock, BlockEdges>();
+
+/** The block, sentence and word at a spoken range, or null when the range has no markdown source. */
 export function readAloudPosition(
   speech: ReadAloudSpeech,
   spokenStart: number,
@@ -605,25 +625,36 @@ export function readAloudPosition(
       ? { text, occurrence: occurrences(shown(block.spokenStart, start), text) }
       : undefined;
   };
-  // The block's outermost words with shown text, past any formula at either end. A mark the reply
-  // sets apart at the end, as in "prêt ?", is in many blocks; the word before it finds this one.
-  let edges = blockEdges.get(block);
-  if (!edges) {
-    const spoken = speech.text.slice(block.spokenStart, block.spokenEnd);
+  // The outermost words with shown text in a stretch of the block, past any formula at either end. A
+  // mark the reply sets apart at the end, as in "prêt ?", is in many blocks; the word before it
+  // finds this one.
+  const outermost = (from: number, to: number) => {
+    const spoken = speech.text.slice(from, to).trimEnd();
     const words = [...spoken.replace(/(?:\s[,.;:!?…]+)+$/, "").matchAll(/\S+/g)];
     const edge = (ordered: typeof words) => {
       for (const word of ordered) {
-        const start = block.spokenStart + word.index;
+        const start = from + word.index;
         const found = cue(start, start + word[0].length);
         if (found) return found;
       }
       return null;
     };
+    return { first: edge(words), last: edge([...words].reverse()) };
+  };
+  let edges = blockEdges.get(block);
+  if (!edges) {
     edges = {
-      start: block.sourceStart,
-      end: block.sourceEnd,
-      first: edge(words),
-      last: edge([...words].reverse()),
+      block: {
+        start: block.sourceStart,
+        end: block.sourceEnd,
+        ...outermost(block.spokenStart, block.spokenEnd),
+      },
+      sentences: blockSentences(speech.text.slice(block.spokenStart, block.spokenEnd)).map(
+        (range) => ({
+          start: block.spokenStart + range.start,
+          end: block.spokenStart + range.end,
+        }),
+      ),
     };
     blockEdges.set(block, edges);
   }
@@ -631,8 +662,11 @@ export function readAloudPosition(
     .slice(spokenStart, spokenEnd)
     .filter((source) => source !== ADDED);
   if (wordSources.length === 0) return null;
+  const sentence = edges.sentences.findLast((range) => range.start <= spokenStart);
+  if (sentence) sentence.edges ??= outermost(sentence.start, sentence.end);
   return {
-    block: edges,
+    block: edges.block,
+    sentence: sentence?.edges ?? edges.block,
     word: {
       start: Math.min(...wordSources),
       end: Math.max(...wordSources) + 1,

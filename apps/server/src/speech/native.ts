@@ -19,7 +19,7 @@ let stream;
 let audio;
 let options;
 let nativeStreaming;
-let lowLatency;
+let liveWindow;
 let useVad;
 let scored;
 let revision;
@@ -39,7 +39,7 @@ const newAudio = (filterSilence) => createSpeechAudio({
 const openAsr = async () => {
   if (nativeStreaming) {
     session = model.createSession(threads);
-    stream = await session.stream(lowLatency ? { ...options, family: lowLatency } : options);
+    stream = await session.stream(liveWindow ? { ...options, family: liveWindow } : options);
   }
 };
 const disposeVad = () => {
@@ -162,11 +162,14 @@ process.on("message", async (message) => {
         throw new Error("The selected speech GPU is unavailable.");
       model = await TranscribeModel.load(message.path, device ? { device } : { backend: message.acceleration });
       threads = { nThreads: message.nThreads };
-      // A smaller window finalizes sooner but costs several times the compute, which only a
-      // dedicated GPU absorbs; CPUs and integrated GPUs keep the model's own window.
-      const buffered = { kind: "parakeet_buffered", chunkMs: 560, rightMs: 560 };
-      lowLatency = model.device?.deviceType === "gpu" && model.capabilities.supportsStreaming &&
-        model.accepts?.(buffered) ? buffered : undefined;
+      // Words show once their window is heard, two seconds late with the model's own. Smaller
+      // steps repeat more of the past, which a dedicated GPU absorbs; elsewhere looking back less
+      // far keeps the compute below that of the model's own window, with as few errors in Polish.
+      const window = model.device?.deviceType === "gpu"
+        ? { kind: "parakeet_buffered", chunkMs: 560, rightMs: 560 }
+        : { kind: "parakeet_buffered", leftMs: 2000, chunkMs: 560, rightMs: 80 };
+      liveWindow = model.capabilities.supportsStreaming && model.accepts?.(window)
+        ? window : undefined;
       // Loading Silero with the model keeps the first recording from waiting on it.
       if (message.vadPath) await loadVad(message.vadPath).catch(disposeVad);
       process.send({ type: "t3-speech-reply", ok: true, backend: model.backend,

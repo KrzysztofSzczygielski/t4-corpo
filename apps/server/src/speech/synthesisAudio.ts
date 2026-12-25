@@ -91,7 +91,8 @@ export function supertonicText(text: string) {
     )
     .join("\n");
 }
-// Below this a pause after the opening clause would sound like a stumble.
+
+// A shorter opening is over before the line after it is made.
 const OPENING_MIN_CHARS = 12;
 const OPENING_MAX_CHARS = 70;
 const LINE_MAX_CHARS = 200;
@@ -122,6 +123,59 @@ export function quickStartSpans(
   const start =
     opening !== undefined && opening <= OPENING_MAX_CHARS ? cut(first, opening) : [first];
   return [...start, ...rest].flatMap(halve);
+}
+
+// Seconds from the last sound of a line to the first of the next, before any playback speed.
+const CLAUSE_PAUSE = 0.12;
+const SENTENCE_PAUSE = 0.4;
+const PARAGRAPH_PAUSE = 0.65;
+
+/** How long to pause after each of `lines`, by what ends it in `text`: a clause, sentence, or paragraph. */
+export function linePauses<
+  Line extends { readonly text: string; readonly start: number; readonly end: number },
+>(text: string, lines: ReadonlyArray<Line>) {
+  return lines.map((line, index) => {
+    const next = lines[index + 1];
+    const pause = !next
+      ? CLAUSE_PAUSE
+      : text.slice(line.end, next.start).includes("\n")
+        ? PARAGRAPH_PAUSE
+        : /[.!?…。！？]["'”’»)\]]*$/u.test(line.text)
+          ? SENTENCE_PAUSE
+          : CLAUSE_PAUSE;
+    return { ...line, pause };
+  });
+}
+
+/**
+ * `samples` without the silence a model leaves around the line it speaks, which adds up to over a
+ * second between sentences. Quiet endings, such as a final "ć" or "s", are kept and fade out.
+ * Self-contained so the synthesis worker can inline it with `toString()`.
+ */
+export function trimSilence(samples: Float32Array, sampleRate: number, channels: number) {
+  const hop = Math.max(1, Math.round(sampleRate * 0.005)) * channels;
+  const levels: number[] = [];
+  for (let at = 0; at < samples.length; at += hop) {
+    const end = Math.min(at + hop, samples.length);
+    let energy = 0;
+    for (let index = at; index < end; index++) energy += samples[index]! * samples[index]!;
+    levels.push(Math.sqrt(energy / (end - at)));
+  }
+  const loud = [...levels].sort((a, b) => a - b)[Math.floor(levels.length * 0.9)] ?? 0;
+  // 46 dB under the voice: quieter than its softest consonants, louder than the model's silence.
+  const floor = loud * 0.005;
+  const first = levels.findIndex((level) => level > floor);
+  if (first === -1) return samples;
+  const last = levels.findLastIndex((level) => level > floor);
+  const margin = Math.round(sampleRate * 0.02) * channels;
+  const start = Math.max(0, first * hop - margin);
+  const spokenEnd = Math.min(samples.length, (last + 1) * hop);
+  const end = Math.min(samples.length, spokenEnd + margin * 2);
+  const kept = samples.slice(start, end);
+  const fade = end - spokenEnd;
+  for (let index = 0; index < fade; index++)
+    kept[kept.length - 1 - index]! *= Math.floor(index / channels) / (fade / channels);
+  return kept;
 }
 
 const MP3_SAMPLE_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];

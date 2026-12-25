@@ -1,11 +1,21 @@
-import { READ_ALOUD_SPEEDS } from "@t3tools/contracts";
+import { READ_ALOUD_HIGHLIGHT_DELAY, READ_ALOUD_SPEEDS } from "@t3tools/contracts";
 import { useEffect, useState, useSyncExternalStore } from "react";
 import { useGT } from "gt-react";
-import { ArrowDownIcon, ArrowUpIcon, PauseIcon, PlayIcon, SquareIcon } from "lucide-react";
+import {
+  ArrowDownIcon,
+  ArrowUpIcon,
+  HighlighterIcon,
+  MinusIcon,
+  PauseIcon,
+  PlayIcon,
+  PlusIcon,
+  SquareIcon,
+} from "lucide-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
 import { useOwnerWindow } from "~/lib/ownerWindow";
 import { updateClientSettings, useClientSettings } from "../../hooks/useSettings";
 import { readAloudController } from "../../speech/readAloud";
+import { automaticHighlightDelay } from "../../speech/readAloudDelay";
 import {
   readAloudAway,
   returnToReadAloud,
@@ -13,6 +23,7 @@ import {
 } from "../../speech/readAloudHighlight";
 import { Badge } from "../ui/badge";
 import { Button } from "../ui/button";
+import { Popover, PopoverPopup, PopoverTrigger } from "../ui/popover";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
 import { Tooltip, TooltipPopup, TooltipTrigger } from "../ui/tooltip";
 import { ComposerBanner } from "./ComposerBanner";
@@ -86,6 +97,7 @@ export function ReadAloudBar() {
             <div className="flex w-12 items-center">
               <VoiceWaveform level={paused ? 0 : level} />
             </div>
+            {settings.provider === "system" ? null : <HighlightTiming />}
             {/* As wide as the widest speed, so picking one never moves the waveform. */}
             <div className="flex w-18 justify-end">
               <Select
@@ -115,6 +127,62 @@ export function ReadAloudBar() {
         </ComposerBanner.Row>
       </ComposerBanner.Root>
     </ComposerBanner.Attachment>
+  );
+}
+
+/** Moves the highlight against the sound, for outputs that play later than the player knows. */
+function HighlightTiming() {
+  const gt = useGT();
+  const settings = useClientSettings((value) => value.readAloud);
+  const locale = useFormattingLocale();
+  const { min, max, step } = READ_ALOUD_HIGHLIGHT_DELAY;
+  const delay = settings.highlightDelay ?? automaticHighlightDelay();
+  const change = (highlightDelay: number | null) =>
+    void updateClientSettings({ readAloud: { ...settings, highlightDelay } });
+  const shift = (by: number) => change(Math.min(max, Math.max(min, delay + by)));
+  const seconds = new Intl.NumberFormat(locale, {
+    style: "unit",
+    unit: "second",
+    minimumFractionDigits: 2,
+    signDisplay: "exceptZero",
+  });
+  return (
+    <Popover>
+      <PopoverTrigger
+        render={
+          <Button type="button" size="icon-xs" variant="ghost" aria-label={gt`Highlight timing`} />
+        }
+      >
+        <HighlighterIcon />
+      </PopoverTrigger>
+      <PopoverPopup side="top" align="end" width="sm" padding="compact">
+        <div className="flex flex-col gap-2 text-xs">
+          <p className="font-medium">{gt`Highlight timing`}</p>
+          <p className="text-muted-foreground">
+            {gt`If the highlight runs ahead of the voice, press plus until they match. Remote Desktop and Bluetooth play sound late.`}
+          </p>
+          <div className="flex items-center gap-1">
+            <BarButton label={gt`Highlight earlier`} onClick={() => shift(-step)}>
+              <MinusIcon />
+            </BarButton>
+            <span className="w-14 text-center tabular-nums">{seconds.format(delay / 1000)}</span>
+            <BarButton label={gt`Highlight later`} onClick={() => shift(step)}>
+              <PlusIcon />
+            </BarButton>
+            <Button
+              type="button"
+              size="xs"
+              variant="ghost"
+              className="ms-auto"
+              disabled={settings.highlightDelay === null}
+              onClick={() => change(null)}
+            >
+              {gt`Automatic`}
+            </Button>
+          </div>
+        </div>
+      </PopoverPopup>
+    </Popover>
   );
 }
 

@@ -18,8 +18,11 @@ export type AudioCppSynthesisRequest = {
 };
 
 export type AudioCppSpeechStream = {
-  /** Synthesizes the model's next text chunk; `undefined` once the text is spoken. */
-  readonly next: () => AudioCppAudio | undefined;
+  /**
+   * Synthesizes the model's next text chunk, off this thread; `undefined` once the text is spoken.
+   * Until it settles, nothing else may use the model.
+   */
+  readonly next: () => Promise<AudioCppAudio | undefined>;
   readonly close: () => void;
 };
 
@@ -71,7 +74,8 @@ export type AudioCppLibrary = {
 
 /**
  * Binds audio.cpp's C ABI. Self-contained so a worker can inline it with `toString()`:
- * reference nothing from module scope. Calls block the thread, so run it off the server's.
+ * reference nothing from module scope. Only speech is made off the calling thread, in a process
+ * with one pool thread (`UV_THREADPOOL_SIZE=1`); the rest blocks, so keep it off the server's.
  */
 export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCppLibrary {
   const lib = koffi.load(libraryPath);
@@ -178,12 +182,25 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
   };
   // Refuse a library whose major ABI differs from the one these signatures describe.
   if (native.abiVersion() >>> 16 !== 0) throw new Error("Unsupported audio.cpp ABI version.");
-  const check = (status: number, operation: string) => {
-    if (status === 0) return;
-    const detail = native.lastError();
-    throw new Error(
+  const failure = (status: number, operation: string, detail: string | null) =>
+    new Error(
       `audio.cpp ${operation} failed (${native.statusString(status)})${detail ? `: ${detail}` : ""}`,
     );
+  const check = (status: number, operation: string) => {
+    if (status !== 0) throw failure(status, operation, native.lastError());
+  };
+  type Native = Koffi.KoffiFunc<(...args: unknown[]) => unknown>;
+  const offThread = (call: Native, ...args: unknown[]) =>
+    new Promise<unknown>((resolve, reject) => {
+      call.async(...args, (error: unknown, result: unknown) =>
+        error ? reject(error) : resolve(result),
+      );
+    });
+  // The engine keeps an error's text on the thread it happened on: the pool's only one.
+  const checkOffThread = async (operation: string, call: Native, ...args: unknown[]) => {
+    const status = Number(await offThread(call, ...args));
+    if (status !== 0)
+      throw failure(status, operation, (await offThread(native.lastError)) as string | null);
   };
   const registry: [unknown] = [null];
   check(native.registryCreate(null, registry), "registry creation");
@@ -359,12 +376,12 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
               native.requestFree(request);
             };
             return {
-              next() {
+              async next() {
                 if (!pending) return undefined;
                 const result: [unknown] = [null];
                 try {
                   build();
-                  check(native.sessionRun(session, request, result), "synthesis");
+                  await checkOffThread("synthesis", native.sessionRun, session, request, result);
                   return readAudio(result[0]);
                 } finally {
                   if (result[0]) native.resultFree(result[0]);
@@ -388,11 +405,11 @@ export function bindAudioCpp(koffi: typeof Koffi, libraryPath: string): AudioCpp
             native.streamReset(session);
           };
           return {
-            next() {
+            async next() {
               if (!open) return undefined;
               const event: [unknown] = [null];
               try {
-                check(native.streamNextEvent(session, event), "synthesis");
+                await checkOffThread("synthesis", native.streamNextEvent, session, event);
               } catch (error) {
                 close();
                 throw error;

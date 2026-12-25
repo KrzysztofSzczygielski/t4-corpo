@@ -164,7 +164,8 @@ import {
 } from "./composerContextUndo";
 import { ComposerBanner } from "./ComposerBanner";
 import { ReadAloudBar } from "./ReadAloudBar";
-import { warmReadAloud } from "../../speech/readAloud";
+import { useWarmReadAloud } from "../../speech/readAloudAhead";
+import { useWarmDictation } from "../../speech/useWarmDictation";
 import { composerMainSurfaceClassName } from "./ComposerSurface";
 import { CollapsedComposerPromptPreview } from "./CollapsedComposerPromptPreview";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
@@ -2390,8 +2391,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     },
   });
   const { blocksSubmission: voiceInputActive, submitAfterDictation } = speechInput;
-  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- loading the local voice while a message is written hides its startup from the reply's first reading
-  useEffect(() => warmReadAloud(settings.readAloud), [settings.readAloud]);
+  useWarmDictation(speechInput.available, speechInput.prewarm);
+  useWarmReadAloud(settings.readAloud);
   // Another question in the same card may still be recording or transcribing while on the last question.
   const otherQuestionVoiceActive =
     speechInput.busyElsewhere &&

@@ -253,6 +253,8 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --animate-check-draw: check-draw 200ms ease-out;
   /* The voice level's bars grow in once when its capsule appears. */
   --animate-voice-level-in: voice-level-in 240ms ease-out;
+  /* Dictated words fade in where they land; each waits its turn unseen. */
+  --animate-voice-word-in: voice-word-in 180ms ease-out backwards;
   --color-warning-foreground: var(--warning-foreground);
   --color-warning: var(--warning);
   --color-warning-surface: var(--warning-surface);
@@ -394,6 +396,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
       scale: 1 0.2;
     }
   }
+  @keyframes voice-word-in {
+    from {
+      opacity: 0;
+    }
+  }
   @keyframes status-ping {
     /* Burst first (immediate feedback for click ripples), then hold
        invisible for the rest of the cycle. Mirrors animate-ping's
@@ -495,12 +502,15 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 /* Read aloud: the spoken word stands out like a marker pen, on either theme.
    The tokens carry the theme because a highlight selector cannot take the dark variant. */
 :root[data-read-aloud-highlights] ::highlight(t3-read-aloud-block) {
+  color: var(--read-aloud-block-foreground);
   background-color: var(--read-aloud-block);
+  text-shadow: 0 0 12px var(--read-aloud-glow);
 }
 
 :root[data-read-aloud-highlights] ::highlight(t3-read-aloud-word) {
   color: var(--read-aloud-word-foreground);
   background-color: var(--read-aloud-word);
+  text-shadow: none;
 }
 
 /* Formulas take the read-aloud tint whole; a text highlight through their SVG hides glyphs. */
@@ -1287,9 +1297,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   --destructive-foreground: var(--error-foreground);
   --info: var(--color-blue-500);
   --info-foreground: var(--color-blue-700);
-  /* Read aloud: a soft wash on the block being read and a strong one on the spoken word. */
-  --read-aloud-block: color-mix(in srgb, var(--info) 9%, transparent);
-  --read-aloud-word: var(--color-amber-300);
+  /* Read aloud: warm light on the sentence being read and a strong mark on the spoken word. */
+  --read-aloud-block: color-mix(in srgb, var(--color-amber-300) 42%, transparent);
+  --read-aloud-block-foreground: currentcolor;
+  --read-aloud-glow: color-mix(in srgb, var(--color-amber-400) 80%, transparent);
+  --read-aloud-word: var(--color-amber-400);
   --read-aloud-word-foreground: var(--color-black);
   /* Messages from a guest link, and the sidebar Request status. */
   --guest: var(--color-fuchsia-500);
@@ -1348,7 +1360,9 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
     --border: --alpha(var(--color-white) / 8%);
     --input: --alpha(var(--color-white) / 11%);
     --info-foreground: var(--color-blue-400);
-    --read-aloud-block: color-mix(in srgb, var(--info) 22%, transparent);
+    --read-aloud-block: color-mix(in srgb, var(--color-amber-300) 22%, transparent);
+    --read-aloud-block-foreground: var(--color-amber-200);
+    --read-aloud-word: var(--color-amber-300);
     --guest-foreground: var(--color-fuchsia-300);
     --success-foreground: var(--color-emerald-400);
     --warning-foreground: var(--color-amber-400);

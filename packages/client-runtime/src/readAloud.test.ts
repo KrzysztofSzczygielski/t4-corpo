@@ -1,7 +1,15 @@
 import { expect, it, vi } from "vite-plus/test";
-import { DEFAULT_READ_ALOUD_SETTINGS, EnvironmentId } from "@t3tools/contracts";
-import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
 import {
+  DEFAULT_READ_ALOUD_SETTINGS,
+  EMPTY_SPEECH_SYNTHESIS_CATALOG,
+  EnvironmentId,
+} from "@t3tools/contracts";
+import { readAloudTapAtShown } from "@t3tools/shared/read-aloud";
+import * as Effect from "effect/Effect";
+import { HttpClient, HttpClientResponse } from "effect/http";
+import { PrimaryConnectionTarget, type PreparedConnection } from "./connection/model.ts";
+import {
+  createEnvironmentReadAloud,
   createReadAloudController,
   createReadAloudWarmup,
   createTimedWords,
@@ -388,6 +396,136 @@ it("highlights the spoken word by its markdown range, across chunks, while highl
   await run;
 });
 
+it("marks the first sentence from the click, before any sound, and its words only once heard", async () => {
+  const markdown = "First sentence. Second one.";
+  const prepared = deferred<SpeechPlayback>();
+  const finished = deferred<void>();
+  let emit: ((word: SpokenWord | null) => void) | undefined;
+  const playing = deferred<void>();
+  const controller = createReadAloudController(() => prepared.promise);
+  const run = controller.start("1", markdown, {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "local",
+  });
+  expect(controller.getSnapshot().status).toBe("loading");
+  expect(controller.getHighlight()).toMatchObject({
+    id: "1",
+    spoken: false,
+    sentence: { first: { text: "First" }, last: { text: "sentence." } },
+  });
+  prepared.resolve({
+    play: async () => playing.resolve(),
+    pause: () => {},
+    stop: () => finished.resolve(),
+    finished: finished.promise,
+    words: (listener) => {
+      emit = listener;
+      return () => {};
+    },
+  });
+  await playing.promise;
+  emit?.({ start: 0, end: 5 });
+  expect(controller.getHighlight()).toMatchObject({ spoken: true, word: { start: 0, end: 5 } });
+  controller.stop();
+  await run;
+});
+
+it("has only a local voice make the opening of a reply ahead", async () => {
+  const makeAhead = vi.fn();
+  const controller = createReadAloudController(
+    async () => {
+      throw new Error("Nothing is read.");
+    },
+    undefined,
+    undefined,
+    makeAhead,
+  );
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
+  await controller.makeAhead("A **bold** reply.\n\n```sh\nls\n```", settings);
+  expect(makeAhead).toHaveBeenCalledExactlyOnceWith("A bold reply.", settings);
+  // Cloud voices charge for what they make, heard or not.
+  await controller.makeAhead("Another reply.", { ...settings, provider: "openrouter" });
+  await controller.makeAhead("Another reply.", { ...settings, provider: "system" });
+  expect(makeAhead).toHaveBeenCalledTimes(1);
+  expect(controller.getSnapshot().status).toBe("idle");
+});
+
+it("asks an environment again for its voices, and for the same opening, only after a few minutes", async () => {
+  const environmentId = EnvironmentId.make("speech");
+  const httpBaseUrl = "https://environment.example.test";
+  const socketUrl = "wss://environment.example.test";
+  const prepared: PreparedConnection = {
+    environmentId,
+    label: "Speech",
+    httpBaseUrl,
+    socketUrl,
+    httpAuthorization: null,
+    target: new PrimaryConnectionTarget({
+      environmentId,
+      label: "Speech",
+      httpBaseUrl,
+      wsBaseUrl: socketUrl,
+    }),
+  };
+  let time = 0;
+  let error: string | undefined;
+  const asked: string[] = [];
+  const running: Promise<unknown>[] = [];
+  const client = HttpClient.make((request) => {
+    const path = new URL(request.url).pathname.replace("/api/voice/synthesis/local/", "");
+    asked.push(path);
+    const catalog = { ...EMPTY_SPEECH_SYNTHESIS_CATALOG, defaultModel: "voice" };
+    const answer =
+      path === "prepare"
+        ? new Response(null, { status: 204 })
+        : Response.json(
+            path === "stream" ? { token: "stream" } : { ...catalog, ...(error ? { error } : {}) },
+          );
+    return Effect.succeed(HttpClientResponse.fromWeb(request, answer));
+  });
+  const environment = createEnvironmentReadAloud({
+    connection: () => prepared,
+    run: (effect) => {
+      // oxlint-disable-next-line t3code/no-manual-effect-runtime-in-tests -- Clients hand this controller a runner of promises, as here.
+      const done = Effect.runPromise(
+        effect.pipe(Effect.provideService(HttpClient.HttpClient, client)),
+      );
+      running.push(done);
+      return done;
+    },
+    now: () => time,
+  });
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const, environmentId };
+  const read = () => environment.start("Hello.", settings, new AbortController().signal, undefined);
+  const requests = async (act: () => unknown) => {
+    await act();
+    await Promise.all(running.splice(0));
+    return asked.splice(0).toSorted();
+  };
+
+  expect(await requests(() => environment.makeAhead("Hello.", settings))).toEqual([
+    "models",
+    "prepare",
+  ]);
+  expect(await requests(() => environment.makeAhead("Hello.", settings))).toEqual([]);
+  expect(await requests(read)).toEqual(["stream"]);
+  expect(await requests(() => environment.makeAhead("Another.", settings))).toEqual(["prepare"]);
+
+  time = 5 * 60_000;
+  expect(await requests(() => environment.makeAhead("Another.", settings))).toEqual([
+    "models",
+    "prepare",
+  ]);
+
+  // A list that says why nothing can be read is asked for again as soon as someone tries.
+  time = 10 * 60_000;
+  error = "No voice is installed.";
+  await expect(read()).rejects.toThrow(error);
+  expect(asked.splice(0)).toEqual(["models"]);
+  error = undefined;
+  expect(await requests(read)).toEqual(["models", "stream"]);
+});
+
 it("starts at the block a user picks, keeps its markdown offsets, and ignores a place after the last block", async () => {
   const markdown = "First paragraph.\n\nSecond **bold** one.\n\n```sh\nls\n```";
   const texts: string[] = [];
@@ -638,6 +776,41 @@ it("follows the environment's word timings on the audio clock and estimates them
     // Estimated times only highlight; a seek reads again from the word instead of guessing.
     expect(estimated.secondsAt(4)).toBeUndefined();
     estimated.stop();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("lights a word too short to see together with the next one, at the speed it is heard", async () => {
+  vi.useFakeTimers();
+  try {
+    const text = "towar w hurtowni. A tak";
+    const times = [0, 0.5, 0.65, 1.4, 1.55];
+    const words = [...text.matchAll(/\S+/g)].map((match, index) => ({
+      start: match.index,
+      end: match.index + match[0].length,
+      startSeconds: times[index]!,
+      endSeconds: times[index + 1] ?? 2,
+    }));
+    for (const [rate, expected] of [
+      [1, ["towar", "w", "hurtowni.", "A", "tak"]],
+      [2, ["towar", "w hurtowni.", "A tak"]],
+    ] as const) {
+      let seconds = 0;
+      const timed = createTimedWords({
+        text,
+        load: async () => ({ words, done: true }),
+        clock: () => ({ seconds, rate, playing: false }),
+      });
+      const heard: string[] = [];
+      timed.subscribe((word) => {
+        if (word) heard.push(text.slice(word.start, word.end));
+      });
+      await vi.advanceTimersByTimeAsync(0);
+      for (; seconds < 2; seconds += 0.01) timed.refresh();
+      expect(heard).toEqual(expected);
+      timed.stop();
+    }
   } finally {
     vi.useRealTimers();
   }

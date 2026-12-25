@@ -15,12 +15,14 @@ import * as CloudSpeech from "./CloudSpeech.ts";
 import { localSynthesisLanguage, localSynthesisRuntime } from "./LocalSpeechSynthesis.ts";
 import {
   encodeMp3,
+  linePauses,
   pcm16Mono,
   peakLimiter,
   quickStartSpans,
   speechSentenceSpans,
   splitAtPunctuation,
   supertonicText,
+  trimSilence,
   wavAudio,
 } from "./synthesisAudio.ts";
 
@@ -661,4 +663,35 @@ it("opens with the first clause and halves very long lines without losing text",
   expect(spans.map((span) => span.text).join(" ")).toBe(text);
   // Too short an opening is not worth a pause.
   expect(quickStartSpans(speechSentenceSpans("Tak, działa."))).toHaveLength(1);
+});
+
+it("pauses after each line by what ends it: a clause, a sentence, or a paragraph", () => {
+  const text = "Sprawdziłem magazyn, a potem raport. „Tak”, działa.\nKoniec listy";
+  const lines = linePauses(text, quickStartSpans(speechSentenceSpans(text)));
+  expect(lines.map((line) => line.text)).toEqual([
+    "Sprawdziłem magazyn,",
+    "a potem raport.",
+    "„Tak”, działa.",
+    "Koniec listy",
+  ]);
+  const [clause, sentence, paragraph, last] = lines.map((line) => line.pause);
+  expect(clause).toBeLessThan(sentence!);
+  expect(sentence).toBeLessThan(paragraph!);
+  expect(last).toBe(clause);
+});
+
+it("trims the silence around a line but keeps its quiet ending", () => {
+  const rate = 24_000;
+  const tone = (seconds: number, amplitude: number) =>
+    Array.from({ length: seconds * rate }, (_, index) => amplitude * Math.sin(index / 5));
+  const silence = (seconds: number) => new Array<number>(seconds * rate).fill(0);
+  // A final "ć" is some 40 dB under the vowels before it.
+  const line = [...silence(0.5), ...tone(1, 0.5), ...tone(0.1, 0.005), ...silence(0.6)];
+  const trimmed = trimSilence(Float32Array.from(line), rate, 1);
+  expect(trimmed.length / rate).toBeCloseTo(1.16, 1);
+  const ending = trimmed.subarray(-Math.round(0.14 * rate), -Math.round(0.05 * rate));
+  expect(Math.max(...ending)).toBeGreaterThan(0.004);
+  expect(Math.abs(trimmed.at(-1)!)).toBeLessThan(0.001);
+  // Nothing but silence is left alone.
+  expect(trimSilence(new Float32Array(100), rate, 1)).toHaveLength(100);
 });

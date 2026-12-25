@@ -21,6 +21,9 @@ export const READ_ALOUD_LABELS = {
   elevenlabs: "ElevenLabs",
 } as const;
 
+/** How far clients let the highlight be moved against the sound, in milliseconds. */
+export const READ_ALOUD_HIGHLIGHT_DELAY = { min: -500, max: 1500, step: 50 } as const;
+
 export const ReadAloudSettings = Schema.Struct({
   provider: Schema.Literals([
     "off",
@@ -47,6 +50,18 @@ export const ReadAloudSettings = Schema.Struct({
   language: Schema.String.check(Schema.isMinLength(2), Schema.isMaxLength(16)),
   skipCodeBlocks: Schema.Boolean,
   backgroundPlayback: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
+  /**
+   * Milliseconds the highlight waits for its sound, for outputs that play later than they say, such
+   * as Remote Desktop or Bluetooth. Null leaves it to the client.
+   */
+  highlightDelay: Schema.NullOr(
+    Schema.Number.check(
+      Schema.isBetween({
+        minimum: READ_ALOUD_HIGHLIGHT_DELAY.min,
+        maximum: READ_ALOUD_HIGHLIGHT_DELAY.max,
+      }),
+    ),
+  ).pipe(Schema.withDecodingDefault(Effect.succeed(null))),
 });
 export type ReadAloudSettings = typeof ReadAloudSettings.Type;
 /** The speeds clients offer, within the settings' range. */
@@ -60,6 +75,7 @@ export const DEFAULT_READ_ALOUD_SETTINGS: ReadAloudSettings = {
   language: "auto",
   skipCodeBlocks: true,
   backgroundPlayback: true,
+  highlightDelay: null,
 };
 export const ReadAloudPreference = ReadAloudSettings.pipe(
   Schema.withDecodingDefault(Effect.succeed(DEFAULT_READ_ALOUD_SETTINGS)),
@@ -151,7 +167,16 @@ export const WORD_TIMING_MODEL_ID = "word-timing";
 /** An empty model loads the environment's default local model. */
 export const SpeechSynthesisPrepareRequest = Schema.Struct({
   model: Schema.String.check(Schema.isMaxLength(160)),
+  /** Speech likely to be asked for next, exactly as it would be, so its opening is made ahead. */
+  speech: Schema.optionalKey(
+    Schema.Struct({
+      text: SpeechSynthesisRequest.fields.text,
+      voice: SpeechSynthesisRequest.fields.voice,
+      language: SpeechSynthesisRequest.fields.language,
+    }),
+  ),
 });
+export type SpeechSynthesisPrepareRequest = typeof SpeechSynthesisPrepareRequest.Type;
 export const SpeechSynthesisModelRequest = Schema.Struct({
   modelId: Schema.String.check(Schema.isMinLength(1), Schema.isMaxLength(160)),
 });

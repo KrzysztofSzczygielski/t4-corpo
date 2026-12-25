@@ -39,7 +39,12 @@ import {
   type LocalAlignmentModel,
   type LocalSynthesisModel,
 } from "./localSynthesisWorker.ts";
-import { quickStartSpans, speechSentenceSpans, supertonicText } from "./synthesisAudio.ts";
+import {
+  linePauses,
+  quickStartSpans,
+  speechSentenceSpans,
+  supertonicText,
+} from "./synthesisAudio.ts";
 
 /** A preset the model names itself, one it reads from its own file, or a speaker it imitates. */
 type LocalVoice = {
@@ -72,8 +77,13 @@ type LocalModel = {
   readonly voiceOption?: false;
   /** Request options the model needs beyond voice and speed. */
   readonly options?: Readonly<Record<string, string>>;
-  /** The model speaks each line in one piece, so lines are kept short and timed by their sound. */
+  /**
+   * The model speaks each line in one piece with silence around it, so lines are kept short, put
+   * together with our own pauses, and timed by their sound. Their opening can be made ahead.
+   */
   readonly wholeLines?: true;
+  /** Its file carries megabytes the engine never uses yet reads slowly, so a copy leaves them out. */
+  readonly loadsLeanCopy?: true;
   /** False for a model that rejects a language in the request, taking it from the voice. */
   readonly takesLanguage?: false;
 };
@@ -448,6 +458,7 @@ const LOCAL_SYNTHESIS_MODELS: readonly LocalModel[] = [
     // The default takes 1.5 times as long and transcribes the same.
     options: { num_inference_steps: "5" },
     wholeLines: true,
+    loadsLeanCopy: true,
   },
   pocketModel(
     "english",
@@ -1165,8 +1176,10 @@ const modelFiles = (model: LocalModel) => [
 const totalSize = (files: readonly SpeechModelStore.ModelFile[]) =>
   files.reduce((size, file) => size + file.size, 0);
 
-// Loading takes about ten seconds without a GPU, so a day's use keeps the model.
-const IDLE_UNLOAD_MS = 4 * 60 * 60_000;
+// Clients load the model again whenever their window is used, long before anything is read.
+const IDLE_UNLOAD_MS = 30 * 60_000;
+/** How much of a reply is made ahead: enough to play at 2x while the line after it is made. */
+const PREPARED_OPENING_CHARS = 160;
 
 class LocalSynthesisUnknownModel extends Schema.TaggedError<LocalSynthesisUnknownModel>()(
   "LocalSynthesisUnknownModel",
@@ -1197,6 +1210,9 @@ export type LocalSynthesisInstallError =
   | LocalSynthesisModelNotFound
   | LocalSynthesisInstallFailed;
 
+/** Speech a client is likely to ask for next. */
+export type SpeechToPrepare = Pick<SpeechSynthesisRequest, "text" | "voice" | "language">;
+
 export class LocalSpeechSynthesis extends Context.Service<
   LocalSpeechSynthesis,
   {
@@ -1206,8 +1222,11 @@ export class LocalSpeechSynthesis extends Context.Service<
       modelId: string,
     ) => Effect.Effect<SpeechSynthesisCatalog, LocalSynthesisInstallError>;
     readonly cancel: (modelId: string) => Effect.Effect<SpeechSynthesisCatalog>;
-    /** Loads an installed model ahead of playback, so the first reply starts sooner. */
-    readonly prepare: (modelId: string) => Effect.Effect<void>;
+    /**
+     * Loads an installed model ahead of playback, so the first reply starts sooner. With `speech`,
+     * models that speak whole lines also make its opening, so that reply starts at once.
+     */
+    readonly prepare: (modelId: string, speech?: SpeechToPrepare) => Effect.Effect<void>;
     /** Uses model files already on this machine, from a file or a folder to search. */
     readonly link: (
       source: string,
@@ -1315,6 +1334,8 @@ const make = Effect.gen(function* () {
   const libraryPath = runtime && path.join(runtimeDirectory, runtime.library);
   // audio.cpp unpacks eSpeak's data package here on first use.
   const espeakCache = path.join(config.stateDir, "speech", "cache");
+  const leanDirectory = (model: LocalModel) =>
+    model.loadsLeanCopy && path.join(config.stateDir, "speech", "lean", model.id);
   // Written last, so a directory without it is an interrupted extraction.
   const completeMarker = path.join(runtimeDirectory, ".t3-complete");
 
@@ -1722,6 +1743,11 @@ const make = Effect.gen(function* () {
             modelFiles(model).filter((file) => !shared.has(file.filename)),
             (file) => store.remove(file),
           ).pipe(Effect.mapError((cause) => new LocalSynthesisInstallFailed({ cause })));
+          const lean = leanDirectory(model);
+          if (lean)
+            yield* fs
+              .remove(lean, { recursive: true, force: true })
+              .pipe(Effect.mapError((cause) => new LocalSynthesisInstallFailed({ cause })));
           if (model.espeakData && !remaining.some((entry) => entry.espeakData))
             yield* fs
               .remove(espeakCache, { recursive: true, force: true })
@@ -1761,10 +1787,12 @@ const make = Effect.gen(function* () {
           libraryPath,
           backend: runtime.backend,
           modelPath: paths.modelPath,
+          leanDirectory: leanDirectory(definition),
           ...(paths.espeakPath && {
             env: { AUDIOCPP_ESPEAK_DATA: paths.espeakPath, AUDIOCPP_ESPEAK_CACHE: espeakCache },
           }),
-          threads: Math.max(1, Math.min(8, NodeOS.availableParallelism() - 1)),
+          // A second thread on a core makes no speech sooner, and leaves less for everything else.
+          threads: Math.max(1, Math.min(8, Math.floor(NodeOS.availableParallelism() / 2))),
           signal: lifetime.signal,
         }),
       catch: (cause) =>
@@ -1781,13 +1809,97 @@ const make = Effect.gen(function* () {
     return loaded;
   });
 
-  const prepare = Effect.fn("LocalSpeechSynthesis.prepare")(function* (modelId: string) {
+  // What `definition` is asked to say for `speech`, or undefined while a voice file is missing.
+  const synthesisRequest = Effect.fnUntraced(function* (
+    definition: LocalModel,
+    model: LocalSynthesisModel,
+    speech: SpeechToPrepare & { readonly speed?: number },
+  ) {
+    const voice =
+      definition.voices.find((entry) => entry.id === speech.voice) ?? definition.voices[0]!;
+    const voiceFile = voice.file ?? voice.clip?.file;
+    const voicePath = voiceFile && (yield* store.installedPath(voiceFile));
+    if (voiceFile && !voicePath) return undefined;
+    const language =
+      definition.takesLanguage === false
+        ? undefined
+        : localSynthesisLanguage(speech.language, model.languages);
+    const sentences = speechSentenceSpans(speech.text);
+    const lines = definition.wholeLines
+      ? linePauses(speech.text, quickStartSpans(sentences))
+      : sentences;
+    return {
+      lines: lines
+        .map((line) => ({ ...line, text: definition.speakable?.(line.text) ?? line.text }))
+        .filter((line) => line.text.trim()),
+      ...(language ? { language } : {}),
+      options: {
+        ...definition.options,
+        ...(voice.clip
+          ? definition.clipText && { [definition.clipText]: voice.clip.text }
+          : voicePath
+            ? { voice_embedding_file: voicePath }
+            : definition.voiceOption !== false && { voice_id: voice.id }),
+        ...(definition.appliesSpeed ? { speed: String(speech.speed ?? 1) } : {}),
+      },
+      ...(voice.clip && voicePath ? { voiceClip: voicePath } : {}),
+    };
+  });
+
+  // The model making an opening ahead, which speech someone asked for stops. Each request counts
+  // up, so an opening still waiting its turn is skipped once something else is wanted.
+  let preparing: LocalSynthesisModel | undefined;
+  let wanted = 0;
+  const prepareOpening = Effect.fnUntraced(function* (
+    definition: LocalModel,
+    model: LocalSynthesisModel,
+    speech: SpeechToPrepare,
+  ) {
+    const request = yield* synthesisRequest(definition, model, speech);
+    if (!request) return;
+    let characters = 0;
+    const lines = request.lines.filter((line) => {
+      const opening = characters < PREPARED_OPENING_CHARS;
+      characters += line.text.length;
+      return opening;
+    });
+    yield* Effect.tryPromise({
+      try: async () => {
+        preparing = model;
+        try {
+          await model.prepare({ ...request, lines });
+        } finally {
+          preparing = undefined;
+        }
+      },
+      catch: (cause) =>
+        new SpeechSynthesisError({ provider: "local", reason: "unavailable", cause }),
+    });
+    // The worker is busy until it answers, even when the client that asked is gone.
+  }, Effect.uninterruptible);
+
+  const prepare = Effect.fn("LocalSpeechSynthesis.prepare")(function* (
+    modelId: string,
+    speech?: SpeechToPrepare,
+  ) {
     const definition = findDefinition(modelId);
-    if (!definition || (worker?.model.alive && worker.modelId === definition.id)) return;
+    if (!definition) return;
+    const opening = definition.wholeLines ? speech : undefined;
+    if (!opening && worker?.model.alive && worker.modelId === definition.id) return;
     const paths = yield* loadablePaths(definition);
     if (!paths) return;
+    const request = opening ? ++wanted : 0;
+    if (opening) preparing?.cancel();
     yield* permit
-      .withPermits(1)(ensureWorker(definition, paths))
+      .withPermits(1)(
+        ensureWorker(definition, paths).pipe(
+          Effect.flatMap((model) =>
+            opening && request === wanted
+              ? prepareOpening(definition, model, opening)
+              : Effect.void,
+          ),
+        ),
+      )
       .pipe(
         Effect.andThen(Effect.sync(() => Queue.offerUnsafe(idleDeadlines, undefined))),
         Effect.catchTags({
@@ -1808,12 +1920,11 @@ const make = Effect.gen(function* () {
     if (!definition)
       return yield* new SpeechSynthesisError({ provider: "local", reason: "model-unavailable" });
     const paths = yield* loadablePaths(definition);
-    const voice =
-      definition.voices.find((entry) => entry.id === request.voice) ?? definition.voices[0]!;
-    const voiceFile = voice.file ?? voice.clip?.file;
-    const voicePath = voiceFile && (yield* store.installedPath(voiceFile));
-    if (!paths || (voiceFile && !voicePath))
+    if (!paths)
       return yield* new SpeechSynthesisError({ provider: "local", reason: "missing-model" });
+    // An opening made ahead gives way at once; its lines are kept, the one in progress too.
+    wanted++;
+    preparing?.cancel();
     // Held until the stream ends, after any cancelled synthesis has stopped.
     // Interruptible, so a request abandoned while waiting stops waiting.
     yield* Effect.acquireRelease(
@@ -1825,32 +1936,14 @@ const make = Effect.gen(function* () {
       { interruptible: true },
     );
     const model = yield* ensureWorker(definition, paths);
-    const language =
-      definition.takesLanguage === false
-        ? undefined
-        : localSynthesisLanguage(request.language, model.languages);
-    const sentences = speechSentenceSpans(request.text);
-    const lines = (definition.wholeLines ? quickStartSpans(sentences) : sentences)
-      .map((line) => ({ ...line, text: definition.speakable?.(line.text) ?? line.text }))
-      .filter((line) => line.text.trim());
+    const spokenRequest = yield* synthesisRequest(definition, model, request);
+    if (!spokenRequest)
+      return yield* new SpeechSynthesisError({ provider: "local", reason: "missing-model" });
     // One encoder spans the whole reply, so PCM time is MP3 time.
     let spokenSeconds = 0;
     const spoken = model
       .stream(
-        {
-          lines,
-          ...(language ? { language } : {}),
-          options: {
-            ...definition.options,
-            ...(voice.clip
-              ? definition.clipText && { [definition.clipText]: voice.clip.text }
-              : voicePath
-                ? { voice_embedding_file: voicePath }
-                : definition.voiceOption !== false && { voice_id: voice.id }),
-            ...(definition.appliesSpeed ? { speed: String(request.speed) } : {}),
-          },
-          ...(voice.clip && voicePath ? { voiceClip: voicePath } : {}),
-        },
+        spokenRequest,
         (bytes) => Queue.offerUnsafe(queue, bytes),
         (pcm, rate, span) => {
           Queue.offerUnsafe(queue, {

@@ -2,7 +2,15 @@ import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
 import { speechModelDownloadPercent } from "@t3tools/shared/speech";
 import { mSource, msg, useGT, useMessages } from "gt-react";
 import { MicIcon, XIcon } from "lucide-react";
-import { useEffect, useEffectEvent, useLayoutEffect, useRef, type PointerEvent } from "react";
+import {
+  memo,
+  useEffect,
+  useEffectEvent,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type PointerEvent,
+} from "react";
 
 import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
 import { VoiceLevelLine } from "./VoiceLevelLine";
@@ -294,16 +302,42 @@ export function ComposerDictationLevel(props: {
 
 const selectLiveText = ({ preview }: VoiceInputSessionActivity) => preview;
 
+/** Between words heard together, so a line fills in the order it was said. */
+const LIVE_WORD_STEP_MS = 60;
+
+/** A heard word, faded in where it lands. One the model corrects later changes in place. */
+const LiveWord = memo(function LiveWord(props: { text: string; settled: boolean; delay: number }) {
+  // Another delay would restart the fade, so the word keeps its first.
+  const [animationDelay] = useState(`${props.delay}ms`);
+  return (
+    <span
+      style={{ animationDelay }}
+      className={cn(
+        "animate-voice-word-in transition-colors duration-200 motion-reduce:animate-none motion-reduce:transition-none",
+        !props.settled && "text-muted-foreground",
+      )}
+    >
+      {props.text}
+    </span>
+  );
+});
+
 /** The words heard so far, shown while they are spoken; only this part re-renders for them. */
 export function ComposerLiveTranscript(props: { ownerKey: string; draftEmpty: boolean }) {
   const { session } = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
   const preview = useVoiceInputSessionActivity(session, props.ownerKey, selectLiveText);
+  const { state } = useVoiceInputSessionSnapshot(session);
   const ref = useRef<HTMLDivElement>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the newest words of a long dictation in view
   useLayoutEffect(() => {
     if (preview && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
   }, [preview]);
-  if (!preview || !(preview.committed + preview.tentative).trim()) return null;
+  const words = preview ? [...(preview.committed + preview.tentative).matchAll(/\s*\S+/g)] : [];
+  const [heard, setHeard] = useState({ words: 0, before: 0 });
+  // Adjusted during render, so new words mount knowing which of them came first.
+  if (heard.words !== words.length)
+    setHeard({ words: words.length, before: Math.min(heard.words, words.length) });
+  if (!preview || !words.length) return null;
   return (
     <div
       ref={ref}
@@ -317,8 +351,19 @@ export function ComposerLiveTranscript(props: { ownerKey: string; draftEmpty: bo
         props.draftEmpty && "pointer-events-none -mt-[1lh]",
       )}
     >
-      <span>{preview.committed}</span>
-      <span className="text-muted-foreground">{preview.tentative}</span>
+      {words.map((word, index) => (
+        <LiveWord
+          // oxlint-disable-next-line react/no-array-index-key -- a word is where it is said; its text can be corrected
+          key={index}
+          text={word[0]}
+          settled={word.index + word[0].length <= preview.committed.length}
+          delay={Math.max(0, index - heard.before) * LIVE_WORD_STEP_MS}
+        />
+      ))}
+      {state.phase === "recording" ? (
+        // Where the next word lands.
+        <span className="ms-0.5 inline-block h-[1.1em] w-0.5 animate-status-pulse rounded-full bg-primary align-text-bottom motion-reduce:animate-none" />
+      ) : null}
     </div>
   );
 }

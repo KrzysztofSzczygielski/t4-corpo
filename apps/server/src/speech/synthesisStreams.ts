@@ -38,6 +38,8 @@ import {
 const UNREAD_GRACE: Duration.Input = "30 seconds";
 // Players reconnect, such as Safari probing a byte range before the real request.
 const RECONNECT_GRACE: Duration.Input = "5 seconds";
+// A stream not opened yet, while other speech waits for the one a local model makes at a time.
+const UNREAD_GRACE_WHILE_OTHERS_WAIT: Duration.Input = "2 seconds";
 // Finished audio stays for players that re-request it after playing.
 const FINISHED_RETENTION: Duration.Input = "2 minutes";
 // A timings read answers by then even when nothing changed, so a lost client is not held.
@@ -111,22 +113,38 @@ const make = Effect.gen(function* () {
   const random = yield* SecureRandom.SecureRandom;
   const scope = yield* Effect.scope;
   const jobs = new Map<string, Job>();
+  // How many starts wait for their first audio. Speech whose player left makes way for them.
+  let waiting = 0;
+
+  const idleGrace = (job: Job, done: boolean): Duration.Input => {
+    if (done) return FINISHED_RETENTION;
+    if (waiting > 0) return job.everRead ? 0 : UNREAD_GRACE_WHILE_OTHERS_WAIT;
+    return job.everRead ? RECONNECT_GRACE : UNREAD_GRACE;
+  };
 
   // A later reader or idle period supersedes this one through `job.idle`.
   const expireWhenIdle = Effect.fnUntraced(function* (token: string, job: Job) {
     const generation = ++job.idle;
     const { done } = yield* SubscriptionRef.get(job.progress);
-    yield* Effect.sleep(done ? FINISHED_RETENTION : job.everRead ? RECONNECT_GRACE : UNREAD_GRACE);
+    yield* Effect.sleep(idleGrace(job, done));
     if (job.idle !== generation || job.readers > 0) return;
     jobs.delete(token);
     if (job.fiber) yield* Fiber.interrupt(job.fiber);
     if (job.alignment) yield* Fiber.interrupt(job.alignment);
   });
 
-  const start = Effect.fn("SpeechSynthesisStreams.start")(function* (
+  const makeWay = Effect.fnUntraced(function* () {
+    for (const [token, job] of jobs) {
+      const { done } = yield* SubscriptionRef.get(job.progress);
+      if (!done && job.readers === 0) yield* expireWhenIdle(token, job).pipe(Effect.forkIn(scope));
+    }
+  });
+
+  const startWaiting = Effect.fnUntraced(function* (
     provider: SpeechSynthesisProvider,
     request: SpeechSynthesisRequest,
   ) {
+    yield* makeWay();
     const source: Stream.Stream<
       CloudSpeech.SpeechSynthesisPart,
       SpeechSynthesisError | ServerSettingsError
@@ -354,6 +372,15 @@ const make = Effect.gen(function* () {
     yield* expireWhenIdle(token, job).pipe(Effect.forkIn(scope));
     return token;
   });
+
+  const start = Effect.fn("SpeechSynthesisStreams.start")(
+    (provider: SpeechSynthesisProvider, request: SpeechSynthesisRequest) =>
+      Effect.acquireUseRelease(
+        Effect.sync(() => waiting++),
+        () => startWaiting(provider, request),
+        () => Effect.sync(() => waiting--),
+      ),
+  );
 
   const read = (token: string, at?: number) =>
     Effect.sync(() => {

@@ -210,16 +210,11 @@ function paint() {
     return measureAway();
   }
   const text = found?.text ?? spokenText(block);
-  const first = locate(text, highlight.block.first);
-  const last = locate(text, highlight.block.last);
-  const word = highlight.word.cue && locate(text, highlight.word.cue);
-  // Marks set apart after the last word, as in "Prêt ?", are not in its cue; the tint covers them,
-  // but not across a line break, which may start a nested item.
-  const tail = last && /^(?:[^\S\n]*[,.;:!?…])+/.exec(text.value.slice(last.end))?.[0].length;
+  const word = highlight.spoken && highlight.word.cue ? locate(text, highlight.word.cue) : null;
+  // The sentence being read leads the eye; its paragraph stands in where the sentence is not found.
   let blockRange =
-    first && last && first.start < last.end
-      ? range(text, first.start, last.end + (tail || 0))
-      : null;
+    stretch(text, highlight.sentence.first, highlight.sentence.last) ??
+    stretch(text, highlight.block.first, highlight.block.last);
   if (!blockRange) {
     blockRange = document.createRange();
     blockRange.selectNodeContents(block);
@@ -495,10 +490,23 @@ function textOffset(text: SpokenText, node: Node, offset: number) {
 /** The cue's place in the rendered text: its `occurrence`-th appearance, counted as the cue was. */
 function locate(text: SpokenText, cue: ReadAloudCue | null) {
   if (!cue) return null;
-  let at = text.value.indexOf(cue.text);
+  // Words lit together have one space between them, wherever the reply breaks its lines.
+  const value = cue.text.includes(" ") ? text.value.replace(/\s/g, " ") : text.value;
+  let at = value.indexOf(cue.text);
   for (let seen = 0; at !== -1 && seen < cue.occurrence; seen++)
-    at = text.value.indexOf(cue.text, at + cue.text.length);
+    at = value.indexOf(cue.text, at + cue.text.length);
   return at === -1 ? null : { start: at, end: at + cue.text.length };
+}
+
+/** The rendered text from the `first` cue through the `last`, or null when either is not found. */
+function stretch(text: SpokenText, first: ReadAloudCue | null, last: ReadAloudCue | null) {
+  const from = locate(text, first);
+  const to = locate(text, last);
+  if (!from || !to || from.start >= to.end) return null;
+  // Marks set apart after the last word, as in "Prêt ?", are not in its cue; the tint covers them,
+  // but not across a line break, which may start a nested item.
+  const tail = /^(?:[^\S\n]*[,.;:!?…])+/.exec(text.value.slice(to.end))?.[0].length;
+  return range(text, from.start, to.end + (tail ?? 0));
 }
 
 function point(text: SpokenText, offset: number, end: boolean) {

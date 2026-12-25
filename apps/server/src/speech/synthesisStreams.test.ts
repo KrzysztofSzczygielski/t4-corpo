@@ -385,6 +385,40 @@ it.effect.each([
   }),
 );
 
+it.effect.each([
+  ["before", "other speech is asked for"],
+  ["after", "other speech already waits"],
+] as const)("makes way at once when its reader leaves %s %s", ([left]) =>
+  Effect.gen(function* () {
+    const source = yield* Queue.unbounded<Uint8Array, SpeechSynthesisError | Cause.Done>();
+    const stopped = yield* Deferred.make<void>();
+    let started = 0;
+    // The second speech is made once the first has stopped, as with a model that speaks one.
+    const speech = Stream.suspend(() =>
+      started++ === 0
+        ? Stream.fromQueue(source).pipe(Stream.ensuring(Deferred.succeed(stopped, undefined)))
+        : Stream.fromEffect(Deferred.await(stopped).pipe(Effect.as(Uint8Array.of(2)))),
+    );
+    yield* Effect.gen(function* () {
+      const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
+      yield* Queue.offer(source, Uint8Array.of(1));
+      const first = yield* streams.start("xai", request);
+      const heard = yield* Deferred.make<void>();
+      const reader = yield* (yield* streams.read(first))!.pipe(
+        Stream.runForEach(() => Deferred.succeed(heard, undefined)),
+        Effect.forkChild,
+      );
+      yield* Deferred.await(heard);
+      if (left === "before") yield* Fiber.interrupt(reader);
+      const second = yield* Effect.forkChild(streams.start("xai", request));
+      yield* Effect.yieldNow;
+      if (left === "after") yield* Fiber.interrupt(reader);
+      expect(yield* audio(yield* streams.read(yield* Fiber.join(second)))).toEqual([2]);
+      expect(yield* streams.read(first)).toBeUndefined();
+    }).pipe(Effect.provide(withSource(speech)));
+  }),
+);
+
 it.effect("times whole lines at once, without the aligner and only once each", () =>
   Effect.gen(function* () {
     const pcm = Int16Array.from({ length: 24_000 }, (_, index) => 8_000 * Math.sin(index / 3));

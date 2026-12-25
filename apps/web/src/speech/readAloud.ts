@@ -9,7 +9,9 @@ import {
 import { spokenWordAt } from "@t3tools/shared/read-aloud";
 import { readPreparedConnection } from "../state/session";
 import { canCapturePlayback, playbackLevels } from "./playbackLevels";
+import { detectHighlightDelay, highlightDelaySeconds } from "./readAloudDelay";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
+import { openStreamedAudio } from "./streamedAudio";
 
 function systemPlayback(
   text: string,
@@ -78,11 +80,12 @@ export const readAloudController = createReadAloudController(
   async (text, settings, signal, from) => {
     if (settings.provider === "system")
       return systemPlayback(text, settings.voice, settings.speed, settings.language);
+    void detectHighlightDelay();
     const speech = await environmentReadAloud.start(text, settings, signal, from);
     const audio = new Audio();
     // CORS mode, like the environment's API requests, so the waveform can read what plays.
     audio.crossOrigin = "anonymous";
-    audio.src = speech.url;
+    let stream = openStreamedAudio(audio, speech.url);
     audio.defaultPlaybackRate = audio.playbackRate = speech.rate(settings.speed);
     // Where in the speech the element's audio starts, once a seek opened it again.
     let opensAt = 0;
@@ -100,7 +103,8 @@ export const readAloudController = createReadAloudController(
       if (timed) return timed;
       const created = speech.timedWords(
         () => ({
-          seconds: opensAt + audio.currentTime,
+          // What is heard now left the player this much earlier.
+          seconds: opensAt + audio.currentTime - highlightDelaySeconds() * audio.playbackRate,
           rate: audio.playbackRate,
           playing: !audio.paused,
         }),
@@ -115,6 +119,7 @@ export const readAloudController = createReadAloudController(
       stop: () => {
         if (timed) for (const type of CLOCK_EVENTS) audio.removeEventListener(type, timed.refresh);
         timed?.stop();
+        stream.close();
         audio.pause();
         audio.removeAttribute("src");
         audio.load();
@@ -125,13 +130,14 @@ export const readAloudController = createReadAloudController(
       seek: (at) => {
         const seconds = timed?.secondsAt(at);
         if (seconds === undefined) return false;
-        if (seekable(audio, seconds - opensAt)) audio.currentTime = seconds - opensAt;
+        if (holds(stream.seekable(), seconds - opensAt)) audio.currentTime = seconds - opensAt;
         else {
           // A live stream ignores seeks beyond what the browser can seek; the environment opens
           // the audio there instead.
           const playing = !audio.paused;
           opensAt = seconds;
-          audio.src = speech.urlAt(seconds);
+          stream.close();
+          stream = openStreamedAudio(audio, speech.urlAt(seconds));
           if (playing) void audio.play().catch(() => {});
         }
         timed?.refresh();
@@ -147,10 +153,11 @@ export const readAloudController = createReadAloudController(
   },
   getMessages,
   prepareReadAloudMath,
+  environmentReadAloud.makeAhead,
 );
 
-function seekable(audio: HTMLAudioElement, seconds: number) {
-  for (let index = 0; index < audio.seekable.length; index++)
-    if (audio.seekable.start(index) <= seconds && seconds <= audio.seekable.end(index)) return true;
+function holds(ranges: TimeRanges, seconds: number) {
+  for (let index = 0; index < ranges.length; index++)
+    if (ranges.start(index) <= seconds && seconds <= ranges.end(index)) return true;
   return false;
 }

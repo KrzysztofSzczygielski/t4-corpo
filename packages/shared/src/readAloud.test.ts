@@ -203,6 +203,10 @@ it("locates a spoken word by markdown range and by its repeats in the block", ()
       first: { text: "The", occurrence: 0 },
       last: { text: "cat.", occurrence: 0 },
     },
+    sentence: {
+      first: { text: "The", occurrence: 0 },
+      last: { text: "cat.", occurrence: 0 },
+    },
     word: {
       start: markdown.lastIndexOf("cat"),
       end: markdown.length,
@@ -404,6 +408,35 @@ it("matches the words beside a formula drawn as math", () => {
     shown,
   )(readAloudPosition(speech, speech.text.indexOf("over"), speech.text.indexOf("over") + 4)!).word;
   expect(word && shown.slice(word.start, word.end)).not.toBe("over");
+});
+
+it("finds the sentence being read inside its paragraph", () => {
+  const markdown =
+    "Plik jest gotowy. Wyślę go np. jutro, a **plik** zapasowy 17. grudnia. Czy plik wystarczy? tak";
+  const speech = readAloudSpeech(markdown, true);
+  const at = (spoken: string, from = 0) => {
+    const start = speech.text.indexOf(spoken, from);
+    return readAloudPosition(speech, start, start + spoken.length)?.sentence;
+  };
+  expect(at("jest")).toEqual({
+    first: { text: "Plik", occurrence: 0 },
+    last: { text: "gotowy.", occurrence: 0 },
+  });
+  // Neither the abbreviation nor the date ends it, and its words are counted in the whole block.
+  for (const word of ["Wyślę", "jutro,", "grudnia."])
+    expect(at(word)).toEqual({
+      first: { text: "Wyślę", occurrence: 0 },
+      last: { text: "grudnia.", occurrence: 0 },
+    });
+  expect(at("plik", speech.text.indexOf("Czy"))).toEqual({
+    first: { text: "Czy", occurrence: 0 },
+    last: { text: "wystarczy?", occurrence: 0 },
+  });
+  // The full stop added for speech is no text the reply shows.
+  expect(at("tak")).toEqual({
+    first: { text: "tak", occurrence: 0 },
+    last: { text: "tak", occurrence: 0 },
+  });
 });
 
 it("reads from a tapped word, else from the block of the line tapped", () => {

@@ -7,28 +7,51 @@ import {
   type AudioCppAudio,
   type AudioCppSynthesisRequest,
 } from "@t3tools/audio-cpp";
+import { leanModelCopy } from "./leanModel.ts";
 import {
   ENCODE_SLICE_SAMPLES,
   mp3Kbps,
   pcm16Mono,
   peakLimiter,
   splitAtPunctuation,
+  trimSilence,
   wavAudio,
 } from "./synthesisAudio.ts";
+
+/** Seconds of finished lines kept for reading them again, or for the first time once prepared. */
+const KEPT_LINE_SECONDS = 180;
 
 // Inlined like the dictation worker, so packaged builds need no separate worker artifact.
 const entry = `
   const { createRequire, findPackageJSON } = await import("node:module");
-  const { readFileSync } = await import("node:fs");
-  const { dirname, join } = await import("node:path");
+  const fs = await import("node:fs");
+  const path = await import("node:path");
+  const { readFileSync } = fs;
+  const { dirname, join } = path;
   const { pathToFileURL } = await import("node:url");
   const bindAudioCpp = ${bindAudioCpp.toString()};
+  const leanModelCopy = ${leanModelCopy.toString()};
   const pcm16Mono = ${pcm16Mono.toString()};
   const peakLimiter = ${peakLimiter.toString()};
   const mp3Kbps = ${mp3Kbps.toString()};
   const splitAtPunctuation = ${splitAtPunctuation.toString()};
+  const trimSilence = ${trimSilence.toString()};
   const wavAudio = ${wavAudio.toString()};
   const clips = new Map();
+  // Lines spoken in one piece, by all that shapes their sound; the oldest goes first.
+  const kept = new Map();
+  const keep = (key, audio) => {
+    kept.delete(key);
+    kept.set(key, audio);
+    const seconds = (entry) => entry.samples.length / entry.channels / entry.sampleRate;
+    let total = 0;
+    for (const entry of kept.values()) total += seconds(entry);
+    for (const [oldest, entry] of kept) {
+      if (total <= ${KEPT_LINE_SECONDS} || oldest === key) break;
+      kept.delete(oldest);
+      total -= seconds(entry);
+    }
+  };
   const packageJson = (name) => {
     const path = findPackageJSON(name, baseUrl);
     if (!path) throw new Error("The " + name + " package is unavailable.");
@@ -41,7 +64,8 @@ const entry = `
     const koffiPath = packageJson("koffi");
     return createRequire(koffiPath)(dirname(koffiPath));
   };
-  let cancelled = false;
+  // Stops the request being answered.
+  let cancel = () => {};
   const reply = (message) => process.send({ type: "t3-synthesis-reply", ...message });
   // lamejs returns Int8Array, which the parent would not recognize as audio bytes.
   const chunk = (bytes) => {
@@ -51,9 +75,52 @@ const entry = `
         bytes: new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.length),
       });
   };
+  // The engine does one thing at a time, off this thread, in the order it was asked.
+  let engine = Promise.resolve();
+  const whenFree = (work) => {
+    const done = engine.then(work);
+    engine = done.catch(() => {});
+    return done;
+  };
+  const making = new Map();
+  // A line made in one piece, freed of the silence around it, and kept.
+  const wholeLine = (request) => {
+    const key = JSON.stringify([request.text, request.voiceClip, request.options, request.language]);
+    const ready = kept.get(key);
+    if (ready) {
+      keep(key, ready);
+      return Promise.resolve(ready);
+    }
+    const started = making.get(key);
+    if (started) return started;
+    const line = whenFree(async () => {
+      const stream = model.stream(request);
+      const parts = [];
+      try {
+        for (let part = await stream.next(); part; part = await stream.next()) parts.push(part);
+      } finally {
+        stream.close();
+      }
+      if (!parts.length) return undefined;
+      const samples = new Float32Array(parts.reduce((size, part) => size + part.samples.length, 0));
+      let at = 0;
+      for (const part of parts) {
+        samples.set(part.samples, at);
+        at += part.samples.length;
+      }
+      const { sampleRate, channels } = parts[0];
+      const audio = { samples: trimSilence(samples, sampleRate, channels), sampleRate, channels };
+      keep(key, audio);
+      return audio;
+    }).finally(() => making.delete(key));
+    // It may fail with nobody waiting for it any more.
+    line.catch(() => {});
+    making.set(key, line);
+    return line;
+  };
   process.on("message", async (message) => {
     if (message.kind === "cancel") {
-      cancelled = true;
+      cancel();
       return;
     }
     try {
@@ -69,12 +136,34 @@ const entry = `
         const lamePath = packageJson("@breezystack/lamejs");
         const lameEntry = join(dirname(lamePath), JSON.parse(readFileSync(lamePath, "utf8")).module);
         lame = await import(pathToFileURL(lameEntry).href);
-        model = bindAudioCpp(koffi, message.libraryPath).loadSpeechModel(message.modelPath, {
+        const engine = bindAudioCpp(koffi, message.libraryPath);
+        const load = (file) => engine.loadSpeechModel(file, {
           backend: message.backend, threads: message.threads,
         });
+        const { modelPath, leanDirectory } = message;
+        if (leanDirectory) {
+          try {
+            model = load(leanModelCopy(fs, path, modelPath, leanDirectory));
+          } catch (error) {
+            console.error("Loading the whole speech model without its lean copy.", error);
+            try { fs.rmSync(leanDirectory, { recursive: true, force: true }); } catch {}
+          }
+        }
+        model ??= load(modelPath);
         reply({ ok: true, backend: model.backend, languages: model.languages });
-      } else if (message.kind === "synthesize") {
-        cancelled = false;
+        // Compiles the encoder now, which its first use would otherwise do before any sound.
+        const tone = Float32Array.from({ length: 44100 }, (_, at) => 0.4 * Math.sin((at * at) / 6e5));
+        const encoder = new lame.Mp3Encoder(1, 44100, mp3Kbps(44100));
+        encoder.encodeBuffer(pcm16Mono(peakLimiter(44100, 1).limit(tone), 1));
+      } else if (message.kind === "synthesize" || message.kind === "prepare") {
+        const heard = message.kind === "synthesize";
+        let cancelled = false;
+        const stopped = new Promise((resolve) => {
+          cancel = () => {
+            cancelled = true;
+            resolve();
+          };
+        });
         // One encoder across every part keeps the MP3 a single seamless stream.
         let encoder;
         let limiter;
@@ -92,27 +181,49 @@ const entry = `
             await new Promise((resolve) => setImmediate(resolve));
           }
         };
-        const { voiceClip, ...request } = message.request;
+        const { voiceClip, lines, ...options } = message.request;
         if (voiceClip && !clips.has(voiceClip)) clips.set(voiceClip, wavAudio(readFileSync(voiceClip)));
         const voiceAudio = voiceClip && clips.get(voiceClip);
-        const { lines, ...options } = request;
-        const pending = lines.map(({ text, start, end }) => ({ text, span: { start, end } }));
+        const requestOf = (text) => ({ ...options, text, ...(voiceAudio && { voiceClip, voiceAudio }) });
+        const play = async (audio) => {
+          encoder ??= new lame.Mp3Encoder(1, audio.sampleRate, mp3Kbps(audio.sampleRate));
+          format ??= { sampleRate: audio.sampleRate, channels: audio.channels };
+          limiter ??= peakLimiter(audio.sampleRate, audio.channels);
+          await emit(limiter.limit(audio.samples));
+        };
+        const pending = lines.map(({ text, start, end, pause }) => ({ text, pause, span: { start, end } }));
         while (pending.length && !cancelled) {
-          const { text, span: line } = pending.shift();
+          const { text, pause, span: line } = pending.shift();
           span = line;
           let spoke = false;
-          let stream;
           try {
-            stream = model.stream({ ...options, text, ...(voiceAudio && { voiceAudio }) });
-            while (!cancelled) {
-              const audio = stream.next();
-              if (!audio) break;
-              spoke = true;
-              encoder ??= new lame.Mp3Encoder(1, audio.sampleRate, mp3Kbps(audio.sampleRate));
-              format ??= { sampleRate: audio.sampleRate, channels: audio.channels };
-              limiter ??= peakLimiter(audio.sampleRate, audio.channels);
-              await emit(limiter.limit(audio.samples));
+            if (pause === undefined) {
+              await whenFree(async () => {
+                const stream = model.stream(requestOf(text));
+                try {
+                  while (!cancelled) {
+                    const audio = await stream.next();
+                    if (!audio) break;
+                    spoke = true;
+                    await play(audio);
+                  }
+                } finally {
+                  stream.close();
+                }
+              });
+              continue;
             }
+            // Cancelled, it answers at once; the line is finished for whoever asks for it next.
+            const audio = await Promise.race([wholeLine(requestOf(text)), stopped]);
+            if (!audio || !heard) continue;
+            // The engine need not wait while this line is encoded.
+            const [next] = pending;
+            if (next && next.pause !== undefined) void wholeLine(requestOf(next.text));
+            spoke = true;
+            const { samples, sampleRate, channels } = audio;
+            const paused = new Float32Array(samples.length + Math.round(pause * sampleRate) * channels);
+            paused.set(samples);
+            await play({ ...audio, samples: paused });
           } catch (error) {
             // A line already partly heard cannot be said again without repeating it.
             if (spoke) throw error;
@@ -122,11 +233,9 @@ const entry = `
             // Kokoro refuses a stretch over its phoneme limit without splitting it itself.
             const halves = /exceeds \\d+ symbols/.test(String(error)) && splitAtPunctuation(text);
             if (skipped && skipped !== text) {
-              if (skipped.trim()) pending.unshift({ text: skipped, span: line });
-            } else if (halves) pending.unshift(...halves.map((half) => ({ text: half, span: line })));
+              if (skipped.trim()) pending.unshift({ text: skipped, pause, span: line });
+            } else if (halves) pending.unshift(...halves.map((half) => ({ text: half, pause, span: line })));
             else throw error;
-          } finally {
-            stream?.close();
           }
         }
         if (encoder && !cancelled) {
@@ -151,10 +260,14 @@ export async function runLocalSynthesisWorker() {
   await run(import.meta.url);
 }
 
-const workerArgs = () =>
+// Its source goes through stdin: a Windows command line holds 32,767 characters, fewer than it has.
+const workerProgram = (): { readonly args: readonly string[]; readonly source?: string } =>
   NodeSea.isSea()
-    ? ["__speech-worker", "synthesis"]
-    : ["--input-type=module", "-e", `const baseUrl = ${JSON.stringify(import.meta.url)};${entry}`];
+    ? { args: ["__speech-worker", "synthesis"] }
+    : {
+        args: ["--input-type=module", "-"],
+        source: `const baseUrl = ${JSON.stringify(import.meta.url)};${entry}`,
+      };
 
 type Reply = {
   readonly type: "t3-synthesis-reply";
@@ -173,7 +286,16 @@ export type LocalAlignmentModel = Awaited<ReturnType<typeof loadLocalAlignmentMo
 
 export type LocalSynthesisRequest = Omit<AudioCppSynthesisRequest, "voiceAudio" | "text"> & {
   /** The text in lines, each spoken in one pass and tagged with where it sits in the request. */
-  readonly lines: ReadonlyArray<SpeechSpan & { readonly text: string }>;
+  readonly lines: ReadonlyArray<
+    SpeechSpan & {
+      readonly text: string;
+      /**
+       * Seconds of silence after the line, in place of what the model leaves around it. Such a
+       * line arrives as one part and is kept, so speaking it again takes no synthesis.
+       */
+      readonly pause?: number;
+    }
+  >;
   /** A 16-bit PCM WAV of the speaker a voice-cloning model imitates. */
   readonly voiceClip?: string;
 };
@@ -183,6 +305,8 @@ type WorkerOptions = {
   /** Falls back to the CPU when the backend has no device here. */
   readonly backend: string;
   readonly modelPath: string;
+  /** Where a lean copy of the model is kept to load instead, for models that carry much unused. */
+  readonly leanDirectory?: string | undefined;
   /** Extra environment for the worker, such as where a model's eSpeak data lives. */
   readonly env?: Readonly<Record<string, string>>;
   readonly threads: number;
@@ -192,11 +316,15 @@ type WorkerOptions = {
 /** An isolated worker process that answers one request at a time; aborting `signal` kills it. */
 function startWorker(options: WorkerOptions) {
   options.signal.throwIfAborted();
-  const child = NodeChildProcess.spawn(process.execPath, workerArgs(), {
-    stdio: ["ignore", "ignore", "inherit", "ipc"],
+  const { args, source } = workerProgram();
+  const child = NodeChildProcess.spawn(process.execPath, args, {
+    stdio: [source === undefined ? "ignore" : "pipe", "ignore", "inherit", "ipc"],
     serialization: "advanced",
-    env: { ...process.env, ...options.env, ELECTRON_RUN_AS_NODE: "1" },
+    // The engine's errors are kept on the thread they happened on, so there is only one.
+    env: { ...process.env, ...options.env, ELECTRON_RUN_AS_NODE: "1", UV_THREADPOOL_SIZE: "1" },
   });
+  // A process gone before it read its source says so by exiting.
+  child.stdin?.on("error", () => {}).end(source);
   let alive = true;
   let pending: ReturnType<typeof Promise.withResolvers<Reply>> | undefined;
   const receivers: {
@@ -282,6 +410,7 @@ function startWorker(options: WorkerOptions) {
         libraryPath: options.libraryPath,
         backend: options.backend,
         modelPath: options.modelPath,
+        leanDirectory: options.leanDirectory,
         threads: options.threads,
       });
     } catch (error) {
@@ -329,7 +458,12 @@ export async function loadLocalSynthesisModel(options: WorkerOptions) {
         worker.receivers.pcm = undefined;
       }
     },
-    /** Stops after the line in progress; the pending `stream` call then resolves. */
+    /** Makes lines that have a pause ahead of the `stream` call that will speak them. */
+    prepare: (request: LocalSynthesisRequest) => worker.send({ kind: "prepare", request }),
+    /**
+     * Ends the pending `stream` or `prepare` call: at once when its lines have pauses, the one in
+     * progress being finished and kept, and otherwise after the part in progress.
+     */
     cancel: () => {
       if (worker.isAlive()) worker.child.send({ kind: "cancel" });
     },

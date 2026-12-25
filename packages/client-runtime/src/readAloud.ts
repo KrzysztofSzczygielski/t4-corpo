@@ -73,8 +73,14 @@ export type SpeechPlayback = {
   levels?: (listener: (level: number) => void) => () => void;
 };
 
-/** What a read-aloud message is reading now, for clients to highlight. */
-export type ReadAloudHighlight = ReadAloudPosition & { readonly id: string };
+/**
+ * What a read-aloud message is reading now, for clients to highlight. `spoken` is false from the
+ * moment reading starts until its first word is heard: the word is only where it will begin.
+ */
+export type ReadAloudHighlight = ReadAloudPosition & {
+  readonly id: string;
+  readonly spoken: boolean;
+};
 
 /** Index of the word being spoken at `seconds`: the last one started, or -1 before the first. */
 // A seek to a word's start can land up to an MP3 frame before it; that still counts as the word.
@@ -113,6 +119,28 @@ function estimateWordTimings(text: string, durationSeconds: number): SpeechSynth
       endSeconds: (elapsed / total) * durationSeconds,
     };
   });
+}
+
+// A word shorter than this flashes by; it lights up together with the word it leads into.
+const MIN_WORD_SECONDS = 0.1;
+
+/** The index of the first word lit together with each word when speech plays at `rate`. */
+function wordGroups(text: string, words: ReadonlyArray<SpeechSynthesisWord>, rate: number) {
+  const groups: number[] = [];
+  words.forEach((word, index) => {
+    const group = groups[index - 1];
+    const first = group === undefined ? undefined : words[group];
+    const before = words[index - 1];
+    const joins =
+      group !== undefined &&
+      first !== undefined &&
+      before !== undefined &&
+      (word.startSeconds - first.startSeconds) / rate < MIN_WORD_SECONDS &&
+      // A short word that ends a phrase stands on its own.
+      text.slice(before.end - 1, word.start + 1).match(/^[\p{L}\p{N}] \S$/u) !== null;
+    groups.push(joins ? group : index);
+  });
+  return groups;
 }
 
 export type PlaybackClock = {
@@ -160,21 +188,35 @@ export function createTimedWords(input: {
   let words: ReadonlyArray<SpeechSynthesisWord> = [];
   const levels: SpeechSynthesisLevel[] = [];
   let estimated = false;
-  let current = -1;
+  let current = "";
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let grouped: { readonly rate: number; readonly count: number; readonly groups: number[] } | null =
+    null;
+  const groupsAt = (rate: number) => {
+    if (grouped?.rate !== rate || grouped.count !== words.length)
+      grouped = { rate, count: words.length, groups: wordGroups(input.text, words, rate) };
+    return grouped.groups;
+  };
   const refresh = () => {
     clearTimeout(timer);
     timer = undefined;
     if (loading.signal.aborted) return;
     const clock = input.clock();
+    const groups = groupsAt(Math.max(clock.rate, 0.1));
     const index = wordIndexAt(words, clock.seconds);
-    if (index !== current) {
-      current = index;
-      const word = words[index];
-      for (const listener of listeners)
-        listener(word ? { start: word.start, end: word.end } : null);
+    const first = groups[index];
+    // Lights the whole group from its first word on.
+    let last = index;
+    while (first !== undefined && groups[last + 1] === first) last++;
+    const start = first === undefined ? undefined : words[first]?.start;
+    const end = words[last]?.end;
+    const spoken = start === undefined || end === undefined ? null : { start, end };
+    const key = spoken ? `${spoken.start}-${spoken.end}` : "";
+    if (key !== current) {
+      current = key;
+      for (const listener of listeners) listener(spoken);
     }
-    const next = words[index + 1];
+    const next = words[last + 1];
     if (clock.playing && next)
       // oxlint-disable-next-line effecttsgo/global-timers -- Players call this outside an Effect runtime.
       timer = setTimeout(
@@ -268,9 +310,35 @@ export type RunEnvironmentSpeech = <A, E>(
 export function createEnvironmentReadAloud(options: {
   readonly connection: (environmentId: EnvironmentId) => PreparedConnection | null;
   readonly run: RunEnvironmentSpeech;
+  readonly now?: () => number;
 }) {
-  // A reply read in chunks asks for the catalog once, keyed by the reading's signal.
-  const catalogs = new WeakMap<AbortSignal, Promise<SpeechSynthesisCatalog>>();
+  const { now = Date.now } = options;
+  // What was last made ahead, so a reply shown again asks for nothing while it is still kept.
+  let ahead = { key: "", at: 0 };
+  // What a provider offers rarely changes, and asking before every reading would delay its sound.
+  const catalogs = new WeakMap<
+    PreparedConnection,
+    Map<string, { readonly at: number; readonly catalog: Promise<SpeechSynthesisCatalog> }>
+  >();
+  const catalogOf = (
+    prepared: PreparedConnection,
+    provider: Parameters<typeof getSpeechSynthesisModels>[1],
+  ) => {
+    const known = catalogs.get(prepared) ?? new Map();
+    catalogs.set(prepared, known);
+    const last = known.get(provider);
+    if (last && now() - last.at < WARM_INTERVAL_MS) return last.catalog;
+    const entry = {
+      at: now(),
+      catalog: options.run(getSpeechSynthesisModels(prepared, provider)),
+    };
+    known.set(provider, entry);
+    const forget = () => {
+      if (known.get(provider) === entry) known.delete(provider);
+    };
+    void entry.catalog.then((catalog) => (catalog.error ? forget() : undefined), forget);
+    return entry.catalog;
+  };
   const connected = (environmentId: EnvironmentId | null) => {
     const prepared = environmentId ? options.connection(environmentId) : null;
     if (!prepared)
@@ -281,8 +349,23 @@ export function createEnvironmentReadAloud(options: {
     warm: createReadAloudWarmup(async (environmentId, model) => {
       const prepared = options.connection(environmentId);
       if (!prepared) throw new Error("The read-aloud environment is not connected.");
-      await options.run(prepareSpeechSynthesis(prepared, model));
+      await options.run(prepareSpeechSynthesis(prepared, { model }));
     }),
+    /** Has the environment make the opening of `text` before anyone asks for it; best effort. */
+    makeAhead: (text: string, settings: ReadAloudSettings) => {
+      const { environmentId, model, voice, language } = settings;
+      const prepared =
+        settings.provider === "local" && environmentId ? options.connection(environmentId) : null;
+      const key = JSON.stringify([environmentId, model, voice, language, text]);
+      if (!prepared || (key === ahead.key && now() - ahead.at < WARM_INTERVAL_MS)) return;
+      const request = { key, at: now() };
+      ahead = request;
+      void catalogOf(prepared, "local").catch(() => {});
+      const speech = { text, voice, language };
+      void options.run(prepareSpeechSynthesis(prepared, { model, speech })).catch(() => {
+        if (ahead === request) ahead = { key: "", at: 0 };
+      });
+    },
     /** Starts speech for `text` from offset `from`; the player plays `url` at `rate(speed)`. */
     start: async (
       text: string,
@@ -294,12 +377,7 @@ export function createEnvironmentReadAloud(options: {
       if (provider === "off") throw new Error("Enable read aloud in Settings → Voice.");
       if (provider === "system") throw new Error("System voices are read on this device.");
       const prepared = connected(settings.environmentId);
-      let pending = catalogs.get(signal);
-      if (!pending) {
-        pending = options.run(getSpeechSynthesisModels(prepared, provider), signal);
-        catalogs.set(signal, pending);
-      }
-      const catalog = await pending;
+      const catalog = await catalogOf(prepared, provider);
       signal.throwIfAborted();
       if (catalog.error) throw new Error(catalog.error);
       const model = settings.model || catalog.defaultModel;
@@ -379,6 +457,8 @@ export function createReadAloudController(
   /** Words for the reply's formulas when replies render them, so they are not read as TeX. */
   prepareMath: (markdown: string) => SpeakMath | undefined | Promise<SpeakMath | undefined> = () =>
     undefined,
+  /** Gets `text` ready to be asked for with the same settings, where that saves time. */
+  makeAhead: (text: string, settings: ReadAloudSettings) => void = () => {},
 ) {
   let state: ReadAloudState = { id: null, status: "idle" };
   let active: AbortController | null = null;
@@ -451,6 +531,16 @@ export function createReadAloudController(
   } | null = null;
   // Counts starts and user stops, so a start still waiting for its words knows it was superseded.
   let requests = 0;
+  // Only replies with formulas or emoji wait for their words, so others start in the same turn.
+  const wordsFor = (markdown: string): ReadAloudWords | Promise<ReadAloudWords> => {
+    const math = prepareMath(markdown);
+    const emoji = prepareReadAloudEmoji(markdown);
+    if (!(math instanceof Promise) && !emoji) return { math };
+    return (async () => ({
+      math: math instanceof Promise ? await math.catch(() => undefined) : math,
+      emoji: emoji && (await emoji.catch(() => undefined)),
+    }))();
+  };
   const release = () => {
     reading = null;
     stopFollowing();
@@ -483,13 +573,8 @@ export function createReadAloudController(
     resumeAt?: number,
   ) => {
     const request = ++requests;
-    // Only replies with formulas or emoji wait for their words, so others start in the same turn.
-    const pendingMath = prepareMath(markdown);
-    const pendingEmoji = prepareReadAloudEmoji(markdown);
-    const words: ReadAloudWords = {
-      math: pendingMath instanceof Promise ? await pendingMath.catch(() => undefined) : pendingMath,
-      emoji: pendingEmoji && (await pendingEmoji.catch(() => undefined)),
-    };
+    const pendingWords = wordsFor(markdown);
+    const words = pendingWords instanceof Promise ? await pendingWords : pendingWords;
     if (request !== requests) return;
     const speech = readAloudSpeech(markdown, settings.skipCodeBlocks, words);
     const offset =
@@ -525,6 +610,12 @@ export function createReadAloudController(
         publish({ id, status: paused ? "paused" : "loading" });
         const from = Math.max(0, Math.min(offset, chunk.start + chunk.text.length) - chunk.start);
         spokenAt = chunk.start + from;
+        // Marks where reading begins right away. System voices may never report a word to move on to.
+        if (settings.provider !== "system") {
+          const first = spokenWordAt(speech.text, spokenAt);
+          const position = readAloudPosition(speech, first.start, first.end);
+          publishHighlight(position ? { id, spoken: false, ...position } : null);
+        }
         // A speed picked during the reading applies to the chunks after it too.
         const next = await prepare(
           chunk.text,
@@ -545,7 +636,7 @@ export function createReadAloudController(
             if (word) spokenAt = chunk.start + word.start;
             const position =
               word && readAloudPosition(speech, chunk.start + word.start, chunk.start + word.end);
-            publishHighlight(position ? { id, ...position } : null);
+            publishHighlight(position ? { id, spoken: true, ...position } : null);
           });
         if (levelListeners.size) followLevels();
         // Playback can fail while the platform is still activating its audio session.
@@ -643,6 +734,13 @@ export function createReadAloudController(
       }
     },
     start,
+    /** Gets the opening of `markdown` ready, for a reply that is likely to be read next. */
+    async makeAhead(markdown: string, settings: ReadAloudSettings) {
+      if (settings.provider !== "local") return;
+      const { text } = readAloudSpeech(markdown, settings.skipCodeBlocks, await wordsFor(markdown));
+      const [opening] = splitReadAloudSpans(text, SPEECH_SYNTHESIS_MAX_TEXT);
+      if (opening) makeAhead(opening.text, settings);
+    },
     /** What message `id`'s read-aloud button does; see `readAloudButtonAction`. */
     async toggle(id: string, markdown: string, settings: ReadAloudSettings) {
       const action = readAloudButtonAction(state, id);

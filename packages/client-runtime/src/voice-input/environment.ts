@@ -1,4 +1,8 @@
-import type { SpeechSynthesisProvider, SpeechSynthesisRequest } from "@t3tools/contracts";
+import type {
+  SpeechSynthesisPrepareRequest,
+  SpeechSynthesisProvider,
+  SpeechSynthesisRequest,
+} from "@t3tools/contracts";
 import {
   encodeSpeechPcmRequest,
   speechPcm16ToFloat32,
@@ -555,15 +559,21 @@ export const speakSpeechMath = (
       }),
   });
 
-/** Loads the environment's local model ahead of playback; an empty model is its default. */
-export const prepareSpeechSynthesis = (prepared: PreparedConnection, model: string) =>
+/**
+ * Loads the environment's local model ahead of playback, and makes the opening of `speech` when
+ * given; an empty model is its default.
+ */
+export const prepareSpeechSynthesis = (
+  prepared: PreparedConnection,
+  payload: SpeechSynthesisPrepareRequest,
+) =>
   request({
     group: "voice",
     prepared,
     method: "POST",
     path: (urls) => urls.prepareSynthesisModel(),
     timeoutMs: INFERENCE_OR_DOWNLOAD_TIMEOUT_MS,
-    run: ({ client, headers }) => client.prepareSynthesisModel({ headers, payload: { model } }),
+    run: ({ client, headers }) => client.prepareSynthesisModel({ headers, payload }),
   });
 
 /** The environment refused because another model's download, link or removal is running. */
