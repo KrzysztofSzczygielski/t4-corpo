@@ -460,6 +460,43 @@ it("finds a paragraph whose last word is a rendered formula, not an earlier head
   readAloudMath.words = undefined;
 });
 
+it("keeps the word being read above the composer that floats over the thread", async () => {
+  const lines = Array.from({ length: 12 }, (_, index) => `Paragraph number${index} here.`);
+  const markdown = lines.join("\n\n");
+  await using _screen = await render(
+    <div data-chat-canvas style={{ position: "relative" }}>
+      <div className="messages-timeline-scroll" style={{ height: 400, overflowY: "auto" }}>
+        <div ref={readAloudHighlightRoot("reply")}>
+          <ChatMarkdown cwd={undefined} text={markdown} />
+        </div>
+        <div style={{ height: 400 }} />
+      </div>
+      <div
+        data-chat-composer-overlay="true"
+        style={{ position: "absolute", insetInline: 0, bottom: 0, height: 200 }}
+      />
+    </div>,
+  );
+  const reading = readAloudController.start("reply", markdown, {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "system",
+  });
+  onTestFinished(() => readAloudController.stop());
+  await vi.waitFor(() => expect(readAloudController.getSnapshot().status).toBe("playing"));
+  const spoken = readAloudText(markdown, true);
+  const cover = document.querySelector("[data-chat-composer-overlay]")!.getBoundingClientRect();
+  for (const index of [5, 9]) {
+    const start = spoken.indexOf(`number${index}`);
+    await act(() => readAloudWords.emit({ start, end: start + 7 }));
+    await vi.waitFor(() => {
+      const word = [...(CSS.highlights.get("t3-read-aloud-word") ?? [])][0] as Range;
+      expect(word.getBoundingClientRect().bottom).toBeLessThan(cover.top);
+    });
+  }
+  readAloudController.stop();
+  await reading;
+});
+
 it("tints a block formula while its words are spoken", async () => {
   settingsOverrides.mathRenderingEnabled = true;
   readAloudMath.words = (tex) =>

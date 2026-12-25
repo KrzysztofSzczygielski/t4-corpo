@@ -24,7 +24,7 @@ const FILE_LABEL_SELECTOR = "[data-slot=context-chip-label]";
 const FOLLOW_PAUSE_MS = 3_000;
 /** Following holds still this long after the pointer lands on a word, so a click hits that word. */
 const HOVER_HOLD_MS = 1_500;
-/** The word stays in the middle of the timeline; leaving that band scrolls it to 40%. */
+/** The word stays in the middle of what shows of the timeline; leaving that scrolls it to 40%. */
 const FOLLOW_BAND = { top: 0.2, bottom: 0.8, target: 0.4 };
 /** The elements read aloud as one block each; matches `rehypeSpeechOffsets`. */
 const SPEECH_BLOCK_SELECTOR = "p, li, h1, h2, h3, h4, h5, h6, tr, pre";
@@ -65,13 +65,23 @@ function setAway(next: typeof away) {
   for (const listener of awayListeners) listener();
 }
 
+/** The timeline without what the composer and the player cover, which float over its end. */
+function visibleView(timeline: HTMLElement) {
+  const { top, bottom } = timeline.getBoundingClientRect();
+  const cover = timeline
+    .closest("[data-chat-canvas]")
+    ?.querySelector("[data-chat-composer-overlay]")
+    ?.getBoundingClientRect().top;
+  return { top, bottom: cover !== undefined && cover > top ? Math.min(cover, bottom) : bottom };
+}
+
 function measureAway() {
   if (!readingId) return setAway(null);
   // Virtualized out of the DOM: it went the way it was last seen going.
   if (!readingRange || !scroller || !readingRange.startContainer.isConnected)
     return setAway(away ?? "below");
   const rect = readingRange.getBoundingClientRect();
-  const view = scroller.getBoundingClientRect();
+  const view = visibleView(scroller);
   setAway(rect.bottom < view.top ? "above" : rect.top > view.bottom ? "below" : null);
 }
 
@@ -539,7 +549,8 @@ function follow(target: Range | null, force = false) {
   if (!force && hoveredAt !== null && performance.now() - hoveredAt < HOVER_HOLD_MS) return;
   const rect = target.getClientRects()[0] ?? target.getBoundingClientRect();
   if (rect.width === 0 && rect.height === 0) return;
-  const view = scroller.getBoundingClientRect();
+  const view = visibleView(scroller);
+  const height = view.bottom - view.top;
   if (userScrolledAt !== null && !force) {
     if (performance.now() - userScrolledAt < FOLLOW_PAUSE_MS) return;
     // Never pull the user back; follow again once they bring the word into view themselves.
@@ -547,12 +558,12 @@ function follow(target: Range | null, force = false) {
     userScrolledAt = null;
   }
   if (
-    rect.top >= view.top + view.height * FOLLOW_BAND.top &&
-    rect.bottom <= view.top + view.height * FOLLOW_BAND.bottom
+    rect.top >= view.top + height * FOLLOW_BAND.top &&
+    rect.bottom <= view.top + height * FOLLOW_BAND.bottom
   )
     return;
   scroller.scrollBy({
-    top: rect.top - (view.top + view.height * FOLLOW_BAND.target),
+    top: rect.top - (view.top + height * FOLLOW_BAND.target),
     behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
   });
 }
