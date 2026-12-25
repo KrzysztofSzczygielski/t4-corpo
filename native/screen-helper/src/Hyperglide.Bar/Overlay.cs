@@ -59,9 +59,7 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
 
     // ---- Following the window
 
-    private static readonly Guid TimerId = Guid.NewGuid();
     private bool hidden;
-    private string? timer;
 
     /// <summary>Takes the drawings off the screen without forgetting them, while another program is in front.</summary>
     public bool Hidden
@@ -71,7 +69,7 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
         {
             if (hidden == value) return;
             hidden = value;
-            if (hidden) { foreach (var id in order) canvas.Erase(id, false); DrawTimer(); }
+            if (hidden) foreach (var id in order) canvas.Erase(id, false);
             else Redraw();
         }
     }
@@ -83,24 +81,6 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
         foreach (var (id, rect) in places)
             if (annotations.TryGetValue(id, out var a) && a.Rect != rect) { annotations[id] = a with { Rect = rect }; moved = true; }
         if (moved && !hidden) Redraw();
-    }
-
-    /// <summary>A line beside the first drawing's label, such as how long it stays. Null removes it.</summary>
-    public void SetTimer(string? text) { if (timer != text) { timer = text; DrawTimer(); } }
-
-    private void DrawTimer()
-    {
-        if (timer is null || hidden || order.Where(plans.ContainsKey).Select(id => plans[id]).FirstOrDefault() is not { } first) { canvas.Erase(TimerId, false); return; }
-        var style = DrawingStyle.For(presenting);
-        double s = first.Scale, gap = 4 * s;
-        var by = first.Label?.Frame ?? first.Bounds;
-        var size = OverlayLayout.PillSize(timer, style, null, s);
-        var work = OverlayLayout.Nearest(canvas.Screens, by.Center).Work;
-        RectD At(double x, double y) => new(x, y, size.Width, size.Height);
-        RectD[] places = [At(by.MaxX + gap, by.MinY), At(by.MinX, by.MinY - gap - size.Height), At(by.MinX, by.MaxY + gap), At(by.MinX - gap - size.Width, by.MinY)];
-        var parts = order.Where(plans.ContainsKey).SelectMany(id => plans[id].Parts).Select(p => p.Bounds).ToArray();
-        var place = places.Where(p => work.Contains(p) && !parts.Any(b => b.Intersects(p))).DefaultIfEmpty(OverlayLayout.Clamp(places[0], work, s)).First();
-        canvas.Draw(TimerId, new(AnnotationKind.Note, null, [new PlanPart.Pill(timer, place)], Look.Gray(0.6), place, s), false);
     }
 
     /// <summary>Screenshots and recordings leave the overlay out, so the model never reads its own drawings, except in presentation mode.</summary>
@@ -129,7 +109,7 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
         plans[id] = plan;
         if (dismissOnMove) anchor = canvas.Pointer;
         if (steps.Count == 2 && before.Count == 1) Redraw(); // The first one gets its number now.
-        else { canvas.Draw(id, plan, replaced is null); DrawTimer(); }
+        else canvas.Draw(id, plan, replaced is null);
         return id;
     }
 
@@ -153,7 +133,6 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
             plans[id] = plan;
             if (!hidden) canvas.Draw(id, plan, false);
         }
-        DrawTimer();
     }
 
     public void RemoveAnnotation(Guid id)
@@ -163,7 +142,7 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
         plans.Remove(id);
         HideChip(true);
         canvas.Erase(id, true);
-        if (order.Count == 0) { anchor = null; Expire(false); DrawTimer(); }
+        if (order.Count == 0) { anchor = null; Expire(false); }
         else Redraw();
     }
 
@@ -174,7 +153,6 @@ public sealed class Overlay : IOverlayPresenting, IDisposable
         order.Clear(); annotations.Clear(); plans.Clear();
         anchor = null;
         HideChip(true);
-        DrawTimer();
     }
 
     public void TaskEnded() => Expire(!settings.KeepAnnotations);

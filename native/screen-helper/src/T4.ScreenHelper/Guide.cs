@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using Hyperglide;
 using Hyperglide.Bar;
+using Hyperglide.Core;
 using Hyperglide.Platform;
 namespace T4.ScreenHelper;
 
@@ -20,7 +21,7 @@ internal sealed class Guide(PerceptionEngine perception, Overlay overlay, UserAc
     private TimeSpan deadline, changing, looked;
     private PointD? click;
     private RectD frame;
-    private bool wanted, finished;
+    private bool wanted, finished, settled;
     private int lost, turns;
 
     public async Task RunAsync(string text, TimeSpan stay)
@@ -37,7 +38,6 @@ internal sealed class Guide(PerceptionEngine perception, Overlay overlay, UserAc
         {
             int left = (int)Math.Ceiling((deadline - clock.Elapsed).TotalSeconds);
             panel.Countdown(left, overlay.HasAnnotations);
-            overlay.SetTimer(Words.Left(left));
             await Task.Delay(Poll);
             if (await DueAsync() && !await AdvanceAsync(stay)) return;
         }
@@ -75,15 +75,17 @@ internal sealed class Guide(PerceptionEngine perception, Overlay overlay, UserAc
         if (click is { } at)
         {
             click = null;
+            Timing.Mark("click seen");
             var hit = overlay.Drawings.Where(d => d.Drawing.Rect is { } r && r.Inset(-4, -4).Contains(at)).Select(d => d.Id).ToArray();
             if (hit.Length > 0)
             {
-                await Task.Delay(300);
-                await Job.SettleAsync(perception);
+                await Job.SettleAsync(perception, ScreenFingerprint.Of(last));
+                settled = true;
                 if (ForegroundTracker.FrontApp is { } now && now.Pid != last.Pid) return !isCaller(now.Pid);
                 var there = Places();
                 // Another step is still marked on this screen: go on to that one.
                 if (!overlay.Drawings.Any(d => !hit.Contains(d.Id) && there.ContainsKey(d.Id))) return true;
+                settled = false;
                 foreach (var id in hit) overlay.RemoveAnnotation(id);
                 deadline = Later(deadline, clock.Elapsed + TimeSpan.FromSeconds(60));
                 return false;
@@ -101,6 +103,7 @@ internal sealed class Guide(PerceptionEngine perception, Overlay overlay, UserAc
         return lost >= 3;
     }
 
+    private int? Screen() => perception.LastObservation is { } o ? ScreenFingerprint.Of(o) : null;
     private static TimeSpan Later(TimeSpan a, TimeSpan b) => a > b ? a : b;
 
     /// <summary>Where the marked controls are now, those that are still there.</summary>
@@ -124,10 +127,19 @@ internal sealed class Guide(PerceptionEngine perception, Overlay overlay, UserAc
             await WindowActivator.ActivateAsync(last.WindowHandle, TimeSpan.FromSeconds(2), CancellationToken.None);
         overlay.ClearAnnotations();
         overlay.Hidden = false;
-        overlay.SetTimer(null);
         panel.Busy(Words.LookingNext);
-        await Job.SettleAsync(perception);
+        if (!settled) await Job.SettleAsync(perception);
+        settled = false;
+        Timing.Mark("next step asked");
+        int? asked = Screen();
         var said = await next();
+        if (!closed() && !overlay.HasAnnotations)
+        {
+            // Nothing marked, and the screen went on changing meanwhile: it was asked too early.
+            await Job.SettleAsync(perception);
+            if (Screen() != asked) said = await next();
+        }
+        Timing.Mark("next step drawn");
         if (closed()) return false;
         if (overlay.HasAnnotations) { Begin(said is { Length: > 0 } ? said : Words.Hint, stay); return true; }
         Begin("", said is null ? stay : FinishStays);

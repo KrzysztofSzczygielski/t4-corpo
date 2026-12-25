@@ -22,7 +22,6 @@ internal static class Words
     public static string MoreHelp => Polish ? "Zostaw strzałki o minutę dłużej" : "Keep the arrows a minute longer";
     public static string Close => Polish ? "Zamknij" : "Close";
     public static string Hint => Polish ? "Kliknij zaznaczone miejsce, a pokażę następne." : "Click what is marked and the next step appears.";
-    public static string Left(int seconds) => (Polish ? "zniknie za " : "closes in ") + Clock(seconds);
     public static string LeftLong(int seconds) => (Polish ? "Strzałki znikną za " : "Arrows close in ") + Clock(seconds);
     public static string ClosesIn(int seconds) => (Polish ? "Zamknie się za " : "Closes in ") + Clock(seconds);
     private static string Clock(int seconds) => seconds >= 60 ? $"{seconds / 60}:{seconds % 60:00}" : $"{seconds} s";

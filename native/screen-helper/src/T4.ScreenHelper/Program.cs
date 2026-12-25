@@ -32,12 +32,14 @@ internal static class Program
     [STAThread]
     private static int Main()
     {
+        Timing.Mark("main");
         using var output = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)) { AutoFlush = true };
         using var input = new StreamReader(Console.OpenStandardInput(), new System.Text.UTF8Encoding(false));
         Request request;
         try { request = JsonSerializer.Deserialize(input.ReadLine() ?? "", Wire.Default.Request) ?? throw new JsonException("no request"); }
         catch (JsonException e) { output.WriteLine(JsonSerializer.Serialize(new Reply("stuck", e.Message, null, 0, 0, 0, 0), Wire.Default.Reply)); return 2; }
 
+        Timing.Mark("request read");
         // Everything runs on one dispatcher, as in Hyperglide itself.
         var ui = Dispatcher.CurrentDispatcher;
         SynchronizationContext.SetSynchronizationContext(new DispatcherSynchronizationContext(ui));
@@ -53,13 +55,23 @@ internal static class Program
     }
 }
 
+/// <summary>When each part happened, on standard error, for whoever measures it.</summary>
+internal static class Timing
+{
+    private static readonly bool On = Environment.GetEnvironmentVariable("T4_SCREEN_HELPER_TIMES") == "1";
+    public static void Mark(string what)
+    {
+        if (On) Console.Error.WriteLine($"TIME {(DateTime.Now - Process.GetCurrentProcess().StartTime).TotalMilliseconds:0} {what}");
+    }
+}
+
 internal sealed class Job(Request request) : IAgentUI
 {
     private const string ShowRules = """
 
 
         # This task
-        You explain by drawing. Only `arrow`, `box`, `circle`, `highlight`, `note`, `draw`, `clear`, `say`, `look` and `done` work; you can't click, type or open anything. Mark every control the user needs, in the order they use them, each with a caption of 1–5 words. If a step is behind a menu or on another page, mark only the control that leads there: when the user has clicked it you get the new screen and mark the next one. Never mark a control you can't see. Call controls by the name they have on screen, untranslated. Write nothing outside the actions. End with one `say` of at most two sentences: what to click now and where it leads, then `done`. Write in the language of the task.
+        You explain by drawing. Only `arrow`, `box`, `circle`, `highlight`, `note`, `draw`, `clear`, `say`, `look` and `done` work; you can't click, type or open anything. Mark every control the user needs, in the order they use them, each with a caption of 1–5 words. If a step is behind a menu or on another page, mark only the control that leads there: when the user has clicked it you get the new screen and mark the next one. Never mark a control you can't see. Call controls by the name they have on screen, untranslated. The user is waiting for the first arrow: draw it at once, without weighing alternatives, and write nothing outside the actions. End with one `say` of at most two sentences: what to click now and where it leads, then `done`. Write in the language of the task.
         """;
     private const string DoRules = """
 
@@ -77,25 +89,10 @@ internal sealed class Job(Request request) : IAgentUI
     {
         // Nothing is saved: these settings live only in this process.
         var settings = new AppSettings { KeepAnnotations = true, DismissOnMouseMove = false };
+        Timing.Mark("job");
         using var tracker = new ForegroundTracker();
         using var perception = new PerceptionEngine(settings, tracker);
-        if (!await BringForwardAsync())
-        {
-            answer(Make("stuck", error ?? $"Could not bring {request.App ?? "another window"} to the front.", 0));
-            return;
-        }
-        using var activity = new UserActivityMonitor();
-        var panel = showOnly ? new GuidePanel() : null;
-        bool stopped = false, dismissed = false, busy = false;
-        if (panel is not null)
-        {
-            panel.CloseClicked += () => dismissed = true;
-            panel.Busy(Words.Looking);
-            panel.Present(Native.WindowRect(Native.GetForegroundWindow()).Center, []);
-        }
-        await Task.Delay(300);
-        await SettleAsync(perception);
-        var window = ForegroundTracker.FrontApp?.Name;
+        Timing.Mark("perception");
         var prompt = SystemPrompt.Build("", false) + (showOnly ? ShowRules : DoRules);
         // T4 Corpo's default is the bare name; then, and for npm's script, Hyperglide finds the program itself.
         var claude = request.ClaudePath is "claude" ? "" : request.ClaudePath;
@@ -106,6 +103,31 @@ internal sealed class Job(Request request) : IAgentUI
         using var overlay = new Overlay(settings, new StudioMode(settings));
         var executor = new Limited(new ActionExecutor(perception, overlay, settings, tracker), showOnly);
         var agent = new AgentController(session, perception, executor, this, () => frozen, _ => launch) { LocateCli = _ => Task.FromResult(true) };
+        // It starts while the window comes to the front.
+        agent.Prewarm();
+        Timing.Mark("model starting");
+        nint before = Native.GetForegroundWindow();
+        if (!await BringForwardAsync())
+        {
+            session.Shutdown();
+            answer(Make("stuck", error ?? $"Could not bring {request.App ?? "another window"} to the front.", 0));
+            return;
+        }
+        Timing.Mark("window in front");
+        using var activity = new UserActivityMonitor();
+        var panel = showOnly ? new GuidePanel() : null;
+        bool stopped = false, dismissed = false, busy = false;
+        if (panel is not null)
+        {
+            panel.CloseClicked += () => dismissed = true;
+            panel.Busy(Words.Looking);
+            panel.Present(Native.WindowRect(Native.GetForegroundWindow()).Center, []);
+        }
+        Timing.Mark("panel");
+        // A window that was in front already has its content.
+        if (Native.GetForegroundWindow() != before) await SettleAsync(perception);
+        Timing.Mark("window settled");
+        var window = ForegroundTracker.FrontApp?.Name;
         activity.OnDoubleEscape = () => { dismissed = true; if (agent.Phase.IsBusy) { stopped = true; agent.Stop(); } };
         // Drawing needs no quiet mouse; clicking does.
         activity.OnUserTakeover = () => { if (!showOnly && agent.Phase.IsBusy) { stopped = true; agent.Stop(); } };
@@ -117,6 +139,7 @@ internal sealed class Job(Request request) : IAgentUI
             var clock = Stopwatch.StartNew();
             busy = false;
             agent.Submit(instruction, InputSource.Typed);
+            Timing.Mark("submitted");
             while (clock.Elapsed < limit)
             {
                 await Task.Delay(40);
@@ -130,6 +153,7 @@ internal sealed class Job(Request request) : IAgentUI
         {
             perception.NoteTaskStarted();
             bool late = await TurnAsync(request.Task);
+            Timing.Mark("answer");
             var text = string.Join("\n", said);
             answer((late, stopped, declined, agent.Phase) switch
             {
@@ -160,24 +184,30 @@ internal sealed class Job(Request request) : IAgentUI
         inputTokens += (t.InputTokens ?? 0) + (t.CacheCreationTokens ?? 0);
         cachedTokens += t.CacheReadTokens ?? 0;
         outputTokens += t.OutputTokens ?? 0;
-#if DEBUG
-        Console.Error.WriteLine($"TURN new {t.InputTokens + t.CacheCreationTokens} cached {t.CacheReadTokens} out {t.OutputTokens}");
-#endif
+        Timing.Mark($"tokens new {t.InputTokens + t.CacheCreationTokens} cached {t.CacheReadTokens} out {t.OutputTokens}");
     }
 
     /// <summary>A window that was just opened first has only its frame; asked about that, the model answers from memory.
-    /// Waits until two looks in a row find the same number of controls, more than a bare title bar has.</summary>
-    internal static async Task SettleAsync(PerceptionEngine perception)
+    /// Waits until the screen stays the same for a moment, with more than a bare title bar: a page often shows its heading first.</summary>
+    /// <param name="old">The screen before a click. For a moment it stays as it was; that must not pass for the result.</param>
+    internal static async Task SettleAsync(PerceptionEngine perception, int? old = null)
     {
         const int titleBarOnly = 8;
+        var quiet = TimeSpan.FromMilliseconds(450);
+        var since = TimeSpan.Zero;
         var clock = Stopwatch.StartNew();
-        int before = -1;
-        while (clock.Elapsed < TimeSpan.FromSeconds(4))
+        int? before = null;
+        // A chat that is being written never gets quiet.
+        var limit = TimeSpan.FromSeconds(old is null ? 4 : 2.5);
+        while (clock.Elapsed < limit)
         {
-            int now = (await perception.ObserveAsync(false)).Elements.Count;
-            if (now == before && now > titleBarOnly) return;
-            before = now;
-            await Task.Delay(150);
+            var observation = await perception.ObserveAsync(false);
+            int? now = ScreenFingerprint.Of(observation);
+            Timing.Mark($"look {observation.Elements.Count}");
+            bool waitsForChange = now == old && clock.Elapsed < TimeSpan.FromSeconds(1);
+            if (now != before) (before, since) = (now, clock.Elapsed);
+            else if (!waitsForChange && clock.Elapsed - since >= quiet && observation.Elements.Count > titleBarOnly) return;
+            await Task.Delay(60);
         }
     }
 
@@ -266,7 +296,7 @@ internal sealed class Limited : IActionExecuting, IActionExecutorDelegate
         return all;
     }
     public void TaskEnded() => inner.TaskEnded();
-    public void ExecutorWillPerform(AgentAction action, string description) { Performed++; Delegate?.ExecutorWillPerform(action, description); }
+    public void ExecutorWillPerform(AgentAction action, string description) { Performed++; Timing.Mark("does " + description); Delegate?.ExecutorWillPerform(action, description); }
     public void ExecutorDidFail(AgentAction action, string error) => Delegate?.ExecutorDidFail(action, error);
     public Task<bool> ExecutorNeedsConfirmationAsync(string message) => Delegate?.ExecutorNeedsConfirmationAsync(message) ?? Task.FromResult(false);
     public void ExecutorDidSay(string text) => Delegate?.ExecutorDidSay(text);
@@ -325,7 +355,8 @@ internal sealed class Counting : IModelSession
     public Counting(IModelSession inner, Action<TurnResult> count)
     {
         this.inner = inner;
-        inner.EventHandler = e => { if (e is ModelEvent.Result r) count(r.Turn); EventHandler?.Invoke(e); };
+        bool first = true;
+        inner.EventHandler = e => { if (first && e is not ModelEvent.Result) { first = false; Timing.Mark("first event " + e.GetType().Name); } if (e is ModelEvent.Result) { first = true; Timing.Mark("turn over"); } if (e is ModelEvent.Result r) count(r.Turn); EventHandler?.Invoke(e); };
         inner.TerminationHandler = reason => TerminationHandler?.Invoke(reason);
     }
     public Action<ModelEvent>? EventHandler { get; set; }
@@ -334,6 +365,7 @@ internal sealed class Counting : IModelSession
     public void Start() => inner.Start();
     public void Send(string text, byte[]? imageJpeg, MessagePriority? priority)
     {
+        Timing.Mark("sent");
 #if DEBUG
         Console.Error.WriteLine($"SEND {text}\n[image: {imageJpeg?.Length ?? 0}]");
 #endif
