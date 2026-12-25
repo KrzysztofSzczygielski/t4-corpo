@@ -245,8 +245,8 @@ it("paints the block and the repeated word being read aloud, and clears them on 
   onTestFinished(() => readAloudController.stop());
   await vi.waitFor(() => expect(readAloudController.getSnapshot().status).toBe("playing"));
   // The read-aloud ::highlight rules match only under this marker, set before the first word.
-  const marked = () => document.documentElement.hasAttribute("data-read-aloud-highlights");
-  expect(marked()).toBe(true);
+  const marked = () => document.querySelectorAll("[data-read-aloud-highlights]");
+  expect([...marked()]).toEqual([screen.container.firstElementChild]);
   const spoken = readAloudText(markdown, true);
   const painted = (name: string) => [...(CSS.highlights.get(name) ?? [])].map(String);
   for (const word of ["amber", "cedar"]) {
@@ -294,7 +294,7 @@ it("paints the block and the repeated word being read aloud, and clears them on 
   expect(painted("t3-read-aloud-word")).toEqual(["alpha"]);
   readAloudController.stop();
   await reading;
-  expect(marked()).toBe(false);
+  expect(marked()).toHaveLength(0);
   expect(painted("t3-read-aloud-word")).toEqual([]);
   expect(painted("t3-read-aloud-block")).toEqual([]);
 });

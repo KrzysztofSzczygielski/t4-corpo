@@ -44,6 +44,8 @@ const UNREAD_GRACE_WHILE_OTHERS_WAIT: Duration.Input = "2 seconds";
 const FINISHED_RETENTION: Duration.Input = "2 minutes";
 // A timings read answers by then even when nothing changed, so a lost client is not held.
 const TIMINGS_WAIT: Duration.Input = "10 seconds";
+// A player opens its audio well within this; one that comes later finds its words timed.
+const PLAYER_WAIT: Duration.Input = "250 millis";
 
 const round = (seconds: number) => Math.round(seconds * 1000) / 1000;
 
@@ -70,6 +72,8 @@ type Job = {
     /** Every word is timed; can trail `done` while the last audio is aligned. */
     readonly timed: boolean;
   }>;
+  /** Done once a player has its first audio. */
+  readonly played: Deferred.Deferred<void>;
   fiber?: Fiber.Fiber<void>;
   alignment?: Fiber.Fiber<void>;
   failed: boolean;
@@ -162,6 +166,7 @@ const make = Effect.gen(function* () {
         done: false,
         timed: false,
       }),
+      played: yield* Deferred.make<void>(),
       failed: false,
       readers: 0,
       everRead: false,
@@ -287,6 +292,7 @@ const make = Effect.gen(function* () {
       // Opened on the first PCM, so providers with their own timings never load a model.
       const opened: { session?: SpeechAligner.AlignmentSession | undefined } = {};
       let timedTo = -1;
+      let spoken: ReturnType<typeof textWords> | undefined;
       yield* Stream.fromQueue(pcm).pipe(
         Stream.runForEach((part) =>
           Effect.gen(function* () {
@@ -294,7 +300,9 @@ const make = Effect.gen(function* () {
               // The limiter's last samples repeat the span whose words are already timed.
               if (part.span.end <= timedTo) return;
               timedTo = part.span.end;
-              const words = textWords(request.text).filter(
+              // Timing the first words at once would hold up a player asking for their sound.
+              if (!lead) yield* Deferred.await(job.played).pipe(Effect.timeoutOption(PLAYER_WAIT));
+              const words = (spoken ??= textWords(request.text)).filter(
                 (word) => word.start >= part.span.start && word.end <= part.span.end,
               );
               yield* addWords(
@@ -417,6 +425,7 @@ const make = Effect.gen(function* () {
                 () => served,
                 (sent, progress) => [progress.count, job.chunks.slice(sent, progress.count)],
               ),
+              Stream.tap(() => Deferred.succeed(job.played, undefined)),
               // A cut-off stream must fail the player rather than end as if complete.
               Stream.concat(
                 Stream.suspend(() =>

@@ -82,8 +82,8 @@ type LocalModel = {
    * together with our own pauses, and timed by their sound. Their opening can be made ahead.
    */
   readonly wholeLines?: true;
-  /** Its file carries megabytes the engine never uses yet reads slowly, so a copy leaves them out. */
-  readonly loadsLeanCopy?: true;
+  /** Runs on ONNX Runtime, several times as fast on a CPU as audio.cpp, which stays the fallback. */
+  readonly runsOnOnnx?: true;
   /** False for a model that rejects a language in the request, taking it from the voice. */
   readonly takesLanguage?: false;
 };
@@ -409,7 +409,7 @@ const LOCAL_SYNTHESIS_MODELS: readonly LocalModel[] = [
   {
     id: "supertonic-3",
     name: "Supertonic 3",
-    description: "Fastest with a GPU.",
+    description: "Ten voices in 31 languages. Fast on any computer.",
     file: {
       id: AUDIO_CPP_GGUF,
       revision: GGUF_REVISION,
@@ -458,7 +458,7 @@ const LOCAL_SYNTHESIS_MODELS: readonly LocalModel[] = [
     // The default takes 1.5 times as long and transcribes the same.
     options: { num_inference_steps: "5" },
     wholeLines: true,
-    loadsLeanCopy: true,
+    runsOnOnnx: true,
   },
   pocketModel(
     "english",
@@ -1334,8 +1334,6 @@ const make = Effect.gen(function* () {
   const libraryPath = runtime && path.join(runtimeDirectory, runtime.library);
   // audio.cpp unpacks eSpeak's data package here on first use.
   const espeakCache = path.join(config.stateDir, "speech", "cache");
-  const leanDirectory = (model: LocalModel) =>
-    model.loadsLeanCopy && path.join(config.stateDir, "speech", "lean", model.id);
   // Written last, so a directory without it is an interrupted extraction.
   const completeMarker = path.join(runtimeDirectory, ".t3-complete");
 
@@ -1743,11 +1741,6 @@ const make = Effect.gen(function* () {
             modelFiles(model).filter((file) => !shared.has(file.filename)),
             (file) => store.remove(file),
           ).pipe(Effect.mapError((cause) => new LocalSynthesisInstallFailed({ cause })));
-          const lean = leanDirectory(model);
-          if (lean)
-            yield* fs
-              .remove(lean, { recursive: true, force: true })
-              .pipe(Effect.mapError((cause) => new LocalSynthesisInstallFailed({ cause })));
           if (model.espeakData && !remaining.some((entry) => entry.espeakData))
             yield* fs
               .remove(espeakCache, { recursive: true, force: true })
@@ -1781,18 +1774,25 @@ const make = Effect.gen(function* () {
     if (worker?.model.alive && worker.modelId === definition.id) return worker.model;
     yield* unloadWorker;
     // Uninterruptible, so a stream stopped mid-load still records the process it started.
+    const cores = NodeOS.availableParallelism();
     const loaded = yield* Effect.tryPromise({
       try: () =>
         loadLocalSynthesisModel({
           libraryPath,
           backend: runtime.backend,
           modelPath: paths.modelPath,
-          leanDirectory: leanDirectory(definition),
+          // More threads than this gain next to nothing, and take from what shows the words.
+          ...(definition.runsOnOnnx && {
+            supertonic: {
+              threads: Math.max(1, Math.min(4, Math.floor(cores / 3))),
+              languages: definition.languages,
+            },
+          }),
           ...(paths.espeakPath && {
             env: { AUDIOCPP_ESPEAK_DATA: paths.espeakPath, AUDIOCPP_ESPEAK_CACHE: espeakCache },
           }),
           // A second thread on a core makes no speech sooner, and leaves less for everything else.
-          threads: Math.max(1, Math.min(8, Math.floor(NodeOS.availableParallelism() / 2))),
+          threads: Math.max(1, Math.min(8, Math.floor(cores / 2))),
           signal: lifetime.signal,
         }),
       catch: (cause) =>

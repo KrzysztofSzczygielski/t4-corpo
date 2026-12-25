@@ -134,6 +134,7 @@ it("cleans text the way Supertonic's reference implementation does before it rea
   expect(supertonicText("Done 🎉 — all 12 pass 👍.\n✅ passing, “quoted” at @claude")).toBe(
     'Done - all 12 pass.\npassing, "quoted" at at claude',
   );
+  expect(supertonicText("Napisz „tak”.")).toBe('Napisz "tak".');
 });
 
 // An MPEG audio frame header's version bits and sample-rate index give the encoded rate.

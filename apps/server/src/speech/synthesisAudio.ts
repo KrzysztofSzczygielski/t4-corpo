@@ -60,15 +60,16 @@ export function splitAtPunctuation(text: string) {
   return [characters.slice(0, half).join(""), characters.slice(half).join("")];
 }
 
-// Supertonic's reference text preprocessing (supertone-inc/supertonic `py/helper.py`): its
-// indexer has no entry for emoji and some symbols, and rejects the whole text over one.
+// Supertonic's reference text preprocessing (supertone-inc/supertonic `py/helper.py`), plus the low
+// quotes it forgets: its indexer has no entry for emoji and some symbols, and rejects the whole
+// text over one.
 const SUPERTONIC_EMOJI =
   /[\u{1F600}-\u{1F64F}\u{1F300}-\u{1F5FF}\u{1F680}-\u{1F6FF}\u{1F700}-\u{1F77F}\u{1F780}-\u{1F7FF}\u{1F800}-\u{1F8FF}\u{1F900}-\u{1F9FF}\u{1FA00}-\u{1FA6F}\u{1FA70}-\u{1FAFF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}\u{1F1E6}-\u{1F1FF}]|\u{FE0F}|\u{200D}/gu;
 const SUPERTONIC_REPLACEMENTS: ReadonlyArray<readonly [RegExp, string]> = [
   [/[–‑—]/g, "-"],
   [/_/g, " "],
-  [/[“”]/g, '"'],
-  [/[‘’´`]/g, "'"],
+  [/[“”„]/g, '"'],
+  [/[‘’‚´`]/g, "'"],
   [/[[\]|/#→←]/g, " "],
   [/[♥☆♡©\\]/g, ""],
   [/@/g, " at "],
@@ -181,6 +182,8 @@ export function trimSilence(samples: Float32Array, sampleRate: number, channels:
 const MP3_SAMPLE_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 // About half a second at 44.1 kHz, which encodes in about 15 ms.
 export const ENCODE_SLICE_SAMPLES = 1152 * 20;
+// Enough to play while the slice after it is encoded, even at twice the speed.
+export const FIRST_SLICE_SAMPLES = 1152 * 8;
 
 /**
  * Downmixes to mono 16-bit PCM, clipping out-of-range and non-finite samples.

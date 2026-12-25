@@ -12,7 +12,7 @@ import { readAloudController } from "./readAloud";
 const BLOCK_HIGHLIGHT = "t3-read-aloud-block";
 const WORD_HIGHLIGHT = "t3-read-aloud-word";
 const HOVER_HIGHLIGHT = "t3-read-aloud-hover";
-/** On the root while a reply is read aloud; the `::highlight` rules match only under it. */
+/** On the reply being read aloud; the `::highlight` rules match only in it. */
 const HIGHLIGHT_MARKER = "data-read-aloud-highlights";
 /** Text a listener never hears: controls, icons, labels the UI adds, footnote links, and math markup. */
 const UNSPOKEN_SELECTOR =
@@ -54,6 +54,7 @@ let readingRange: Range | null = null;
 // Where the word being read is, relative to the view, while it is out of view.
 let away: "above" | "below" | null = null;
 let tinted: HTMLElement[] = [];
+let marked: HTMLElement | null = null;
 const awayListeners = new Set<() => void>();
 // One per mounted timeline; each reveals only replies in its own thread.
 const revealers = new Set<(id: string) => boolean>();
@@ -121,9 +122,9 @@ export function readAloudHighlightRoot(id: string) {
       CSS.highlights.set(HOVER_HIGHLIGHT, highlights.hover);
       readAloudController.subscribeHighlight(paint);
       readAloudController.subscribe(markReading);
-      markReading();
     }
     roots.set(id, element);
+    markReading();
     paint();
     return () => {
       if (roots.get(id) === element) roots.delete(id);
@@ -161,13 +162,18 @@ function formulaAt(root: HTMLElement, start: number, end: number) {
   return null;
 }
 
-/** The hover underline shows as soon as a reply is being read, before its first word is spoken. */
+/**
+ * The hover underline shows as soon as a reply is being read, before its first word is spoken.
+ * Marking more than that reply would have the browser restyle the whole window before it starts.
+ */
 function markReading() {
-  const { status } = readAloudController.getSnapshot();
-  document.documentElement.toggleAttribute(
-    HIGHLIGHT_MARKER,
-    status !== "idle" && status !== "error",
-  );
+  const { id, status } = readAloudController.getSnapshot();
+  const reading = id !== null && status !== "idle" && status !== "error";
+  const root = (reading && roots.get(id)) || null;
+  if (root === marked) return;
+  marked?.removeAttribute(HIGHLIGHT_MARKER);
+  root?.setAttribute(HIGHLIGHT_MARKER, "");
+  marked = root;
 }
 
 function paint() {

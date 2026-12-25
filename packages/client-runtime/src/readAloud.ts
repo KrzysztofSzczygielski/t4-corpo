@@ -607,8 +607,16 @@ export function createReadAloudController(
     active = owner;
     try {
       for (const chunk of chunks) {
-        publish({ id, status: paused ? "paused" : "loading" });
         const from = Math.max(0, Math.min(offset, chunk.start + chunk.text.length) - chunk.start);
+        // Asked for before the window draws that it is loading, which takes longer than asking.
+        // A speed picked during the reading applies to the chunks after it too.
+        const asked = prepare(
+          chunk.text,
+          reading?.settings ?? settings,
+          owner.signal,
+          from > 0 ? from : undefined,
+        );
+        publish({ id, status: paused ? "paused" : "loading" });
         spokenAt = chunk.start + from;
         // Marks where reading begins right away. System voices may never report a word to move on to.
         if (settings.provider !== "system") {
@@ -616,13 +624,7 @@ export function createReadAloudController(
           const position = readAloudPosition(speech, first.start, first.end);
           publishHighlight(position ? { id, spoken: false, ...position } : null);
         }
-        // A speed picked during the reading applies to the chunks after it too.
-        const next = await prepare(
-          chunk.text,
-          reading?.settings ?? settings,
-          owner.signal,
-          from > 0 ? from : undefined,
-        );
+        const next = await asked;
         if (active !== owner) {
           dispose(next);
           return;

@@ -501,13 +501,13 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 
 /* Read aloud: the spoken word stands out like a marker pen, on either theme.
    The tokens carry the theme because a highlight selector cannot take the dark variant. */
-:root[data-read-aloud-highlights] ::highlight(t3-read-aloud-block) {
+[data-read-aloud-highlights] ::highlight(t3-read-aloud-block) {
   color: var(--read-aloud-block-foreground);
   background-color: var(--read-aloud-block);
   text-shadow: 0 0 12px var(--read-aloud-glow);
 }
 
-:root[data-read-aloud-highlights] ::highlight(t3-read-aloud-word) {
+[data-read-aloud-highlights] ::highlight(t3-read-aloud-word) {
   color: var(--read-aloud-word-foreground);
   background-color: var(--read-aloud-word);
   text-shadow: none;
@@ -523,7 +523,7 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
 }
 
 /* The word a click reads from while a reply is read aloud. */
-:root[data-read-aloud-highlights] ::highlight(t3-read-aloud-hover) {
+[data-read-aloud-highlights] ::highlight(t3-read-aloud-hover) {
   text-decoration-line: underline;
   text-decoration-thickness: 2px;
   text-decoration-color: var(--read-aloud-word);

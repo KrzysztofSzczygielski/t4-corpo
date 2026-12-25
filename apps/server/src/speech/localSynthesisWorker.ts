@@ -7,9 +7,10 @@ import {
   type AudioCppAudio,
   type AudioCppSynthesisRequest,
 } from "@t3tools/audio-cpp";
-import { leanModelCopy } from "./leanModel.ts";
+import { supertonicOnThread, supertonicThread } from "./supertonicVoice.ts";
 import {
   ENCODE_SLICE_SAMPLES,
+  FIRST_SLICE_SAMPLES,
   mp3Kbps,
   pcm16Mono,
   peakLimiter,
@@ -24,13 +25,11 @@ const KEPT_LINE_SECONDS = 180;
 // Inlined like the dictation worker, so packaged builds need no separate worker artifact.
 const entry = `
   const { createRequire, findPackageJSON } = await import("node:module");
-  const fs = await import("node:fs");
-  const path = await import("node:path");
-  const { readFileSync } = fs;
-  const { dirname, join } = path;
+  const { readFileSync } = await import("node:fs");
+  const { dirname, join } = await import("node:path");
   const { pathToFileURL } = await import("node:url");
   const bindAudioCpp = ${bindAudioCpp.toString()};
-  const leanModelCopy = ${leanModelCopy.toString()};
+  const supertonicOnThread = ${supertonicOnThread.toString()};
   const pcm16Mono = ${pcm16Mono.toString()};
   const peakLimiter = ${peakLimiter.toString()};
   const mp3Kbps = ${mp3Kbps.toString()};
@@ -83,18 +82,31 @@ const entry = `
     return done;
   };
   const making = new Map();
+  const keyOf = ({ text, voiceClip, options, language }) =>
+    JSON.stringify([text, voiceClip, options, language]);
   // A line made in one piece, freed of the silence around it, and kept.
   const wholeLine = (request) => {
-    const key = JSON.stringify([request.text, request.voiceClip, request.options, request.language]);
+    const key = keyOf(request);
     const ready = kept.get(key);
     if (ready) {
       keep(key, ready);
       return Promise.resolve(ready);
     }
     const started = making.get(key);
-    if (started) return started;
+    if (started) return started.line;
+    let stream;
+    let dropped = false;
+    const drop = () => {
+      dropped = true;
+      making.delete(key);
+      if (model.stopsMidLine) stream?.close();
+    };
     const line = whenFree(async () => {
-      const stream = model.stream(request);
+      if (dropped) return undefined;
+      // One dropped too late to be stopped may have been asked for again.
+      const made = kept.get(key);
+      if (made) return made;
+      stream = model.stream(request);
       const parts = [];
       try {
         for (let part = await stream.next(); part; part = await stream.next()) parts.push(part);
@@ -112,10 +124,14 @@ const entry = `
       const audio = { samples: trimSilence(samples, sampleRate, channels), sampleRate, channels };
       keep(key, audio);
       return audio;
-    }).finally(() => making.delete(key));
+    });
+    const entry = { line, drop };
+    making.set(key, entry);
+    const done = () => {
+      if (making.get(key) === entry) making.delete(key);
+    };
     // It may fail with nobody waiting for it any more.
-    line.catch(() => {});
-    making.set(key, line);
+    line.then(done, done);
     return line;
   };
   process.on("message", async (message) => {
@@ -132,24 +148,24 @@ const entry = `
       } else if (message.kind === "align") {
         reply({ ok: true, words: aligner.align(message.request) });
       } else if (message.kind === "load") {
-        const koffi = loadKoffi();
         const lamePath = packageJson("@breezystack/lamejs");
         const lameEntry = join(dirname(lamePath), JSON.parse(readFileSync(lamePath, "utf8")).module);
         lame = await import(pathToFileURL(lameEntry).href);
-        const engine = bindAudioCpp(koffi, message.libraryPath);
-        const load = (file) => engine.loadSpeechModel(file, {
-          backend: message.backend, threads: message.threads,
-        });
-        const { modelPath, leanDirectory } = message;
-        if (leanDirectory) {
+        const { modelPath, supertonic } = message;
+        if (supertonic) {
           try {
-            model = load(leanModelCopy(fs, path, modelPath, leanDirectory));
+            const threads = await import("node:worker_threads");
+            const data = { baseUrl, modelPath, options: supertonic };
+            // Without its voice this process is of no use; the next request starts another.
+            const gone = () => process.exit(1);
+            model = await supertonicOnThread(threads, ${JSON.stringify(supertonicThread)}, data, gone);
           } catch (error) {
-            console.error("Loading the whole speech model without its lean copy.", error);
-            try { fs.rmSync(leanDirectory, { recursive: true, force: true }); } catch {}
+            console.error("Speaking with audio.cpp instead of ONNX Runtime.", error);
           }
         }
-        model ??= load(modelPath);
+        model ??= bindAudioCpp(loadKoffi(), message.libraryPath).loadSpeechModel(modelPath, {
+          backend: message.backend, threads: message.threads,
+        });
         reply({ ok: true, backend: model.backend, languages: model.languages });
         // Compiles the encoder now, which its first use would otherwise do before any sound.
         const tone = Float32Array.from({ length: 44100 }, (_, at) => 0.4 * Math.sin((at * at) / 6e5));
@@ -170,13 +186,17 @@ const entry = `
         let format;
         // The line each part of the audio speaks, so its words can be aligned to that text.
         let span;
+        // Speech is encoded slice by slice, the first one short since someone waits to hear it.
+        let slice = ${FIRST_SLICE_SAMPLES};
         const emit = async (samples) => {
           const pcm = pcm16Mono(samples, format.channels);
-          if (pcm.length)
-            process.send({ type: "t3-synthesis-pcm", pcm, rate: format.sampleRate, span });
-          // Encoding a text chunk takes longer than synthesizing it, so send it slice by slice.
-          for (let start = 0; start < pcm.length && !cancelled; start += ${ENCODE_SLICE_SAMPLES}) {
-            chunk(encoder.encodeBuffer(pcm.subarray(start, start + ${ENCODE_SLICE_SAMPLES})));
+          for (let start = 0; start < pcm.length && !cancelled; ) {
+            chunk(encoder.encodeBuffer(pcm.subarray(start, start + slice)));
+            // Timing its words takes the server a while, so it gets something to play before that.
+            if (start === 0)
+              process.send({ type: "t3-synthesis-pcm", pcm, rate: format.sampleRate, span });
+            start += slice;
+            slice = ${ENCODE_SLICE_SAMPLES};
             // Lets IPC deliver the slice, and a cancel arrive, before the next one.
             await new Promise((resolve) => setImmediate(resolve));
           }
@@ -192,6 +212,9 @@ const entry = `
           await emit(limiter.limit(audio.samples));
         };
         const pending = lines.map(({ text, start, end, pause }) => ({ text, pause, span: { start, end } }));
+        // Lines still being made for something else give way, except the one this needs first.
+        const needed = lines.map(({ text }) => keyOf(requestOf(text))).find((key) => !kept.has(key));
+        for (const [key, { drop }] of making) if (key !== needed) drop();
         while (pending.length && !cancelled) {
           const { text, pause, span: line } = pending.shift();
           span = line;
@@ -305,8 +328,8 @@ type WorkerOptions = {
   /** Falls back to the CPU when the backend has no device here. */
   readonly backend: string;
   readonly modelPath: string;
-  /** Where a lean copy of the model is kept to load instead, for models that carry much unused. */
-  readonly leanDirectory?: string | undefined;
+  /** Set for Supertonic 3, which then runs on ONNX Runtime, or on the library when that fails. */
+  readonly supertonic?: { readonly threads: number; readonly languages: readonly string[] };
   /** Extra environment for the worker, such as where a model's eSpeak data lives. */
   readonly env?: Readonly<Record<string, string>>;
   readonly threads: number;
@@ -410,7 +433,7 @@ function startWorker(options: WorkerOptions) {
         libraryPath: options.libraryPath,
         backend: options.backend,
         modelPath: options.modelPath,
-        leanDirectory: options.leanDirectory,
+        supertonic: options.supertonic,
         threads: options.threads,
       });
     } catch (error) {
