@@ -54,7 +54,8 @@ const ScreenTaskTool = Tool.make("screen_task", {
     mode: Schema.Literals(["show", "do"]),
     app: Schema.optional(
       Schema.String.check(Schema.isMaxLength(100)).annotate({
-        description: "Program name, such as Excel. Omit for the last one used.",
+        description:
+          "Program name, such as Excel, or T4 Corpo for this app itself (only `show`). Omit for the last one used.",
       }),
     ),
   }),

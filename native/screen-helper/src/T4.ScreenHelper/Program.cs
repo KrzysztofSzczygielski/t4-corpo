@@ -13,7 +13,7 @@ namespace T4.ScreenHelper;
 
 /// <param name="Mode">"show" only draws; "do" also clicks and types.</param>
 /// <param name="App">The app to bring to the front first. Null: the last one used before T4 Corpo.</param>
-/// <param name="CallerPids">T4 Corpo's own processes, whose windows are never the subject.</param>
+/// <param name="CallerPids">T4 Corpo's own processes, whose windows are the subject only when `App` names them.</param>
 internal sealed record Request(string Task, string Mode, string? App, string ClaudePath, string Model, string WorkingDirectory, int[]? CallerPids);
 
 internal sealed record Reply(string Status, string Answer, string? Window, int InputTokens, int CachedTokens, int OutputTokens, int Actions);
@@ -84,6 +84,7 @@ internal sealed class Job(Request request) : IAgentUI
             return;
         }
         await Task.Delay(300);
+        await SettleAsync(perception);
         var window = ForegroundTracker.FrontApp?.Name;
         var prompt = SystemPrompt.Build("", false) + (showOnly ? ShowRules : DoRules);
         // T4 Corpo's default is the bare name; then, and for npm's script, Hyperglide finds the program itself.
@@ -142,13 +143,38 @@ internal sealed class Job(Request request) : IAgentUI
         outputTokens += t.OutputTokens ?? 0;
     }
 
-    /// <summary>The user wrote in T4 Corpo, so its window is in front, never the one they ask about.</summary>
+    /// <summary>A window that was just opened first has only its frame; asked about that, the model answers from memory.
+    /// Waits until two looks in a row find the same number of controls, more than a bare title bar has.</summary>
+    private static async Task SettleAsync(PerceptionEngine perception)
+    {
+        const int titleBarOnly = 8;
+        var clock = Stopwatch.StartNew();
+        int before = -1;
+        while (clock.Elapsed < TimeSpan.FromSeconds(4))
+        {
+            int now = (await perception.ObserveAsync(false)).Elements.Count;
+            if (now == before && now > titleBarOnly) return;
+            before = now;
+            await Task.Delay(150);
+        }
+    }
+
+    /// <summary>The user wrote in T4 Corpo, so its window is in front, though they usually ask about another one.</summary>
     private async Task<bool> BringForwardAsync()
     {
         if (request.App is { Length: > 0 } app)
         {
             // Only programs by name: a path or an address could start anything.
             if (app.IndexOfAny(['\\', '/', ':', '"', '|', '<', '>', '&']) >= 0) { error = "`app` must be a program's name."; return false; }
+            if (IsCallerName(app))
+            {
+                // Clicking here could answer the approvals T4 Corpo asks of the user.
+                if (!showOnly) { error = "T4 Corpo itself can only be shown, with mode show. Its tools change its settings."; return false; }
+                if (ForegroundTracker.FrontApp is { } own && IsCaller(own.Pid)) return true;
+                if (Desktop.FirstWindow(IsCaller) is { } mine && await WindowActivator.ActivateAsync(mine, TimeSpan.FromSeconds(2), CancellationToken.None)) return true;
+                error = "T4 Corpo's window is minimized or closed.";
+                return false;
+            }
             try
             {
                 var opened = await new AppLauncher().OpenAsync(app, _ => throw new OperationCanceledException("needs a confirmation"), CancellationToken.None);
@@ -157,7 +183,7 @@ internal sealed class Job(Request request) : IAgentUI
                     if (ForegroundTracker.FrontApp is { } front && !IsCaller(front.Pid)) return true;
                     await Task.Delay(50);
                 }
-                error = opened.Message;
+                error = $"{app} did not come to the front ({opened.Message}).";
                 return false;
             }
             catch (Exception e) { error = e.Message; return false; }
@@ -165,6 +191,13 @@ internal sealed class Job(Request request) : IAgentUI
         if (ForegroundTracker.FrontApp is { } current && !IsCaller(current.Pid)) return true;
         return Desktop.FirstWindow(pid => pid != Environment.ProcessId && !IsCaller(pid)) is { } window
             && await WindowActivator.ActivateAsync(window, TimeSpan.FromSeconds(2), CancellationToken.None);
+    }
+
+    private bool IsCallerName(string app)
+    {
+        static string Plain(string text) => string.Concat(text.Where(char.IsLetterOrDigit)).ToLowerInvariant();
+        var name = Plain(app);
+        return name is "t4" or "t3code" || name.StartsWith("t4corpo", StringComparison.Ordinal);
     }
 
     private bool IsCaller(int pid) => request.CallerPids?.Contains(pid) == true;
