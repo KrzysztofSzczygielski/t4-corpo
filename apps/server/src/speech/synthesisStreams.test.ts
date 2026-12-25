@@ -384,3 +384,28 @@ it.effect.each([
     );
   }),
 );
+
+it.effect("times whole lines at once, without the aligner and only once each", () =>
+  Effect.gen(function* () {
+    const pcm = Int16Array.from({ length: 24_000 }, (_, index) => 8_000 * Math.sin(index / 3));
+    const span = { start: 0, end: request.text.length };
+    const source = Stream.make<CloudSpeech.SpeechSynthesisPart[]>(
+      { pcm, rate: 24_000, startSeconds: 0, span, whole: true },
+      Uint8Array.of(1),
+      { pcm: pcm.slice(0, 100), rate: 24_000, startSeconds: 1, span, whole: true },
+    );
+    const session = vi.fn(() => Effect.undefined);
+    yield* Effect.gen(function* () {
+      const streams = yield* SpeechSynthesisStreams.SpeechSynthesisStreams;
+      const token = yield* streams.start("xai", request);
+      yield* audio(yield* streams.read(token));
+      const { words } = yield* streams.timings(token, 0);
+      expect(words.map((word) => request.text.slice(word.start, word.end))).toEqual([
+        "Read",
+        "this",
+        "reply.",
+      ]);
+      expect(session).not.toHaveBeenCalled();
+    }).pipe(Effect.provide(withSource(source, { session })));
+  }),
+);

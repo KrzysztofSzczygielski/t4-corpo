@@ -209,6 +209,8 @@ export type SpeechSynthesisPart =
       readonly startSeconds: number;
       /** The request text this audio speaks, which word timing aligns it to. */
       readonly span: { readonly start: number; readonly end: number };
+      /** This is all the audio of `span`, so its words can be timed at once. */
+      readonly whole?: boolean;
     };
 
 // gpt-4o-mini-tts accepts 2,000 tokens, which Chinese or Japanese reaches near 2,000 characters,

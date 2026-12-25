@@ -17,6 +17,7 @@ import {
   encodeMp3,
   pcm16Mono,
   peakLimiter,
+  quickStartSpans,
   speechSentenceSpans,
   splitAtPunctuation,
   supertonicText,
@@ -643,3 +644,21 @@ it.effect.each(["xai", "openrouter"] as const)(
       );
     }),
 );
+
+it("opens with the first clause and halves very long lines without losing text", () => {
+  const long = `${"Kolejne słowa zdania, ".repeat(20)}koniec.`;
+  const text = `Zmieniłem model i sprawdziłem, czy działa. Tak, działa. ${long}`;
+  const spans = quickStartSpans(speechSentenceSpans(text));
+  expect(spans.slice(0, 3).map((span) => span.text)).toEqual([
+    "Zmieniłem model i sprawdziłem,",
+    "czy działa.",
+    "Tak, działa.",
+  ]);
+  for (const span of spans) {
+    expect(text.slice(span.start, span.end)).toBe(span.text);
+    expect(span.text.length).toBeLessThanOrEqual(200);
+  }
+  expect(spans.map((span) => span.text).join(" ")).toBe(text);
+  // Too short an opening is not worth a pause.
+  expect(quickStartSpans(speechSentenceSpans("Tak, działa."))).toHaveLength(1);
+});

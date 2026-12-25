@@ -39,7 +39,7 @@ import {
   type LocalAlignmentModel,
   type LocalSynthesisModel,
 } from "./localSynthesisWorker.ts";
-import { speechSentenceSpans, supertonicText } from "./synthesisAudio.ts";
+import { quickStartSpans, speechSentenceSpans, supertonicText } from "./synthesisAudio.ts";
 
 /** A preset the model names itself, one it reads from its own file, or a speaker it imitates. */
 type LocalVoice = {
@@ -72,6 +72,8 @@ type LocalModel = {
   readonly voiceOption?: false;
   /** Request options the model needs beyond voice and speed. */
   readonly options?: Readonly<Record<string, string>>;
+  /** The model speaks each line in one piece, so lines are kept short and timed by their sound. */
+  readonly wholeLines?: true;
   /** False for a model that rejects a language in the request, taking it from the voice. */
   readonly takesLanguage?: false;
 };
@@ -443,6 +445,9 @@ const LOCAL_SYNTHESIS_MODELS: readonly LocalModel[] = [
       "vi",
     ],
     speakable: supertonicText,
+    // The default takes 1.5 times as long and transcribes the same.
+    options: { num_inference_steps: "5" },
+    wholeLines: true,
   },
   pocketModel(
     "english",
@@ -1160,7 +1165,8 @@ const modelFiles = (model: LocalModel) => [
 const totalSize = (files: readonly SpeechModelStore.ModelFile[]) =>
   files.reduce((size, file) => size + file.size, 0);
 
-const IDLE_UNLOAD_MS = 10 * 60_000;
+// Loading takes about ten seconds without a GPU, so a day's use keeps the model.
+const IDLE_UNLOAD_MS = 4 * 60 * 60_000;
 
 class LocalSynthesisUnknownModel extends Schema.TaggedError<LocalSynthesisUnknownModel>()(
   "LocalSynthesisUnknownModel",
@@ -1823,7 +1829,8 @@ const make = Effect.gen(function* () {
       definition.takesLanguage === false
         ? undefined
         : localSynthesisLanguage(request.language, model.languages);
-    const lines = speechSentenceSpans(request.text)
+    const sentences = speechSentenceSpans(request.text);
+    const lines = (definition.wholeLines ? quickStartSpans(sentences) : sentences)
       .map((line) => ({ ...line, text: definition.speakable?.(line.text) ?? line.text }))
       .filter((line) => line.text.trim());
     // One encoder spans the whole reply, so PCM time is MP3 time.
@@ -1846,7 +1853,13 @@ const make = Effect.gen(function* () {
         },
         (bytes) => Queue.offerUnsafe(queue, bytes),
         (pcm, rate, span) => {
-          Queue.offerUnsafe(queue, { pcm, rate, startSeconds: spokenSeconds, span });
+          Queue.offerUnsafe(queue, {
+            pcm,
+            rate,
+            startSeconds: spokenSeconds,
+            span,
+            ...(definition.wholeLines ? { whole: true } : {}),
+          });
           spokenSeconds += pcm.length / rate;
         },
       )

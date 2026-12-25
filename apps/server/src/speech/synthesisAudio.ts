@@ -91,6 +91,39 @@ export function supertonicText(text: string) {
     )
     .join("\n");
 }
+// Below this a pause after the opening clause would sound like a stumble.
+const OPENING_MIN_CHARS = 12;
+const OPENING_MAX_CHARS = 70;
+const LINE_MAX_CHARS = 200;
+
+/**
+ * Shortens what must be synthesized before anything is heard: the first line ends at its first
+ * clause break, and very long lines are halved at punctuation.
+ */
+export function quickStartSpans(
+  lines: ReadonlyArray<{ readonly text: string; readonly start: number; readonly end: number }>,
+) {
+  type Line = (typeof lines)[number];
+  const cut = (line: Line, at: number): Line[] =>
+    [line.text.slice(0, at), line.text.slice(at)].flatMap((part, index) => {
+      const text = part.trim();
+      const start = line.start + (index ? at : 0) + part.length - part.trimStart().length;
+      return text ? [{ text, start, end: start + text.length }] : [];
+    });
+  const halve = (line: Line): Line[] => {
+    const at = line.text.length > LINE_MAX_CHARS && splitAtPunctuation(line.text)?.[0]?.length;
+    return at ? cut(line, at).flatMap(halve) : [line];
+  };
+  const [first, ...rest] = lines;
+  if (!first) return [];
+  const opening = [...first.text.matchAll(/[,;:–—]\s/g)]
+    .map((match) => match.index + 1)
+    .find((at) => at >= OPENING_MIN_CHARS);
+  const start =
+    opening !== undefined && opening <= OPENING_MAX_CHARS ? cut(first, opening) : [first];
+  return [...start, ...rest].flatMap(halve);
+}
+
 const MP3_SAMPLE_RATES = [8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000];
 // About half a second at 44.1 kHz, which encodes in about 15 ms.
 export const ENCODE_SLICE_SAMPLES = 1152 * 20;

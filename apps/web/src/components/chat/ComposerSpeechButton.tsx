@@ -2,7 +2,7 @@ import type { VoiceInputState } from "@t3tools/client-runtime/voice-input";
 import { speechModelDownloadPercent } from "@t3tools/shared/speech";
 import { mSource, msg, useGT, useMessages } from "gt-react";
 import { MicIcon, XIcon } from "lucide-react";
-import { useEffect, useEffectEvent, type PointerEvent } from "react";
+import { useEffect, useEffectEvent, useLayoutEffect, useRef, type PointerEvent } from "react";
 
 import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
 import { VoiceLevelLine } from "./VoiceLevelLine";
@@ -14,7 +14,9 @@ import {
   IDLE_VOICE_STATE,
   SILENT_LEVEL_HISTORY,
   useRetainedVoiceInputSession,
+  useVoiceInputSessionActivity,
   useVoiceInputSessionSnapshot,
+  type VoiceInputSessionActivity,
 } from "~/speech/voiceInputSession";
 import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
@@ -287,6 +289,37 @@ export function ComposerDictationLevel(props: {
         !props.live && "opacity-50",
       )}
     />
+  );
+}
+
+const selectLiveText = ({ preview }: VoiceInputSessionActivity) => preview;
+
+/** The words heard so far, shown while they are spoken; only this part re-renders for them. */
+export function ComposerLiveTranscript(props: { ownerKey: string; draftEmpty: boolean }) {
+  const { session } = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
+  const preview = useVoiceInputSessionActivity(session, props.ownerKey, selectLiveText);
+  const ref = useRef<HTMLDivElement>(null);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the newest words of a long dictation in view
+  useLayoutEffect(() => {
+    if (preview && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
+  }, [preview]);
+  if (!preview || !(preview.committed + preview.tentative).trim()) return null;
+  return (
+    <div
+      ref={ref}
+      data-chat-composer-live-transcript="true"
+      // The finished transcript lands in the editor, which screen readers follow.
+      aria-hidden="true"
+      dir="auto"
+      className={cn(
+        "composer-tiptap relative max-h-52 overflow-y-auto leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground",
+        // Starts on the empty draft's own line.
+        props.draftEmpty && "pointer-events-none -mt-[1lh]",
+      )}
+    >
+      <span>{preview.committed}</span>
+      <span className="text-muted-foreground">{preview.tentative}</span>
+    </div>
   );
 }
 

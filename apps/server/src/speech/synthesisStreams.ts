@@ -26,6 +26,7 @@ import { HttpRouter, HttpServerRequest, HttpServerResponse } from "effect/http";
 import * as CloudSpeech from "./CloudSpeech.ts";
 import * as LocalSpeechSynthesis from "./LocalSpeechSynthesis.ts";
 import * as SpeechAligner from "./SpeechAligner.ts";
+import { textWords, timeWordsBySound } from "./wordAlignment.ts";
 import {
   MP3_ENCODER_DELAY_SAMPLES,
   mp3Duration,
@@ -260,13 +261,35 @@ const make = Effect.gen(function* () {
       return release(false);
     };
     // Audio that comes without word timings is timed from its PCM, off the audio's own path.
-    const pcm = yield* Queue.unbounded<SpeechAligner.AlignmentAudio, Cause.Done>();
+    const pcm = yield* Queue.unbounded<
+      SpeechAligner.AlignmentAudio & { readonly whole?: boolean },
+      Cause.Done
+    >();
     job.alignment = yield* Effect.gen(function* () {
       // Opened on the first PCM, so providers with their own timings never load a model.
       const opened: { session?: SpeechAligner.AlignmentSession | undefined } = {};
+      let timedTo = -1;
       yield* Stream.fromQueue(pcm).pipe(
         Stream.runForEach((part) =>
           Effect.gen(function* () {
+            if (part.whole) {
+              // The limiter's last samples repeat the span whose words are already timed.
+              if (part.span.end <= timedTo) return;
+              timedTo = part.span.end;
+              const words = textWords(request.text).filter(
+                (word) => word.start >= part.span.start && word.end <= part.span.end,
+              );
+              yield* addWords(
+                timeWordsBySound(
+                  request.text,
+                  words,
+                  part.pcm,
+                  part.rate,
+                  part.startSeconds + MP3_ENCODER_DELAY_SAMPLES / part.rate,
+                ),
+              );
+              return;
+            }
             if (!("session" in opened)) {
               opened.session = yield* aligner.session(request.text, request.language);
               // Without a timing model the word is never timed; play from the lead-in instead.
