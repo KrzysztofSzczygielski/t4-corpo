@@ -231,6 +231,8 @@ export interface ComposerPromptEditorProps {
   skills: ReadonlyArray<ServerProviderSkill>;
   disabled: boolean;
   workspaceUnavailable?: boolean;
+  /** Drawn in the text at the caret without being part of it, such as words still being spoken. */
+  caretSlot?: HTMLElement | null;
   placeholder: string;
   /** Rendered after the placeholder text, such as a key hint. */
   placeholderSuffix?: ReactNode;
@@ -1094,6 +1096,24 @@ function chipSelectionDecorations({ doc, selection }: EditorState): DecorationSe
   return DecorationSet.create(doc, decorations);
 }
 
+/** `slot` at the caret, marked when a word put there would start with a space. */
+function caretSlotDecoration({ doc, selection }: EditorState, slot: HTMLElement): DecorationSet {
+  const { $to } = selection;
+  const line = $to.parent.textBetween(0, $to.parent.content.size, undefined, (node) =>
+    node.type.name === "hardBreak" ? "\n" : "\uFFFC",
+  );
+  const afterWord =
+    /[\p{L}\p{M}\p{N}\uFFFC.!?,:;)\]}'"”»…]$/u.test(line.slice(0, $to.parentOffset)) &&
+    !/^\S/.test(line.slice($to.parentOffset));
+  const place = () => {
+    slot.toggleAttribute("data-after-word", afterWord);
+    return slot;
+  };
+  return DecorationSet.create(doc, [
+    Decoration.widget($to.pos, place, { side: -1, key: `caret-slot-${afterWord}` }),
+  ]);
+}
+
 type TiptapEditor = NonNullable<ReturnType<typeof useEditor>>;
 
 // Pausing native caret blink after 15s of rest keeps Chromium's compositor idle when nothing changes.
@@ -1370,6 +1390,7 @@ function ComposerPromptEditorTiptapInner(
     skills,
     disabled,
     workspaceUnavailable = false,
+    caretSlot = null,
     placeholder,
     ariaLabel,
     suggestionListId,
@@ -2432,6 +2453,15 @@ function ComposerPromptEditorTiptapInner(
     isKnownModel,
     value,
   ]);
+
+  // After the text above, so what the slot showed and the text that replaces it paint in turn.
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- places the slot in the DOM ProseMirror owns, in the same frame as the text around it
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed) return;
+    editor.view.setProps({
+      decorations: (state) => (caretSlot ? caretSlotDecoration(state, caretSlot) : null),
+    });
+  }, [editor, caretSlot]);
 
   // KeepAlive threads stay mounted out of sight; save and close any open citation comment before
   // another thread takes the viewport so its portal popover does not float over the active thread.

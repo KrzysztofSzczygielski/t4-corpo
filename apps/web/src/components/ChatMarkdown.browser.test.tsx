@@ -247,6 +247,12 @@ it("paints the block and the repeated word being read aloud, and clears them on 
   // The read-aloud ::highlight rules match only under this marker, set before the first word.
   const marked = () => document.querySelectorAll("[data-read-aloud-highlights]");
   expect([...marked()]).toEqual([screen.container.firstElementChild]);
+  // The browser clears a glow only where the text itself has room for one.
+  const shadow = (pseudo?: string) =>
+    getComputedStyle(screen.container.querySelector("p")!, pseudo).textShadow;
+  const glow = shadow("::highlight(t3-read-aloud-block)");
+  expect(glow).toMatch(/ 0px 0px 12px$/);
+  expect(shadow()).toBe("rgba(0, 0, 0, 0) 0px 0px 12px");
   const spoken = readAloudText(markdown, true);
   const painted = (name: string) => [...(CSS.highlights.get(name) ?? [])].map(String);
   for (const word of ["amber", "cedar"]) {

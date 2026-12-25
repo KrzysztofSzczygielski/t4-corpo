@@ -69,6 +69,7 @@ function Composer({
   editorRef = createRef<ComposerPromptEditorHandle>(),
   placeholder = "",
   placeholderSuffix,
+  caretSlot = null,
 }: {
   value: string;
   richTextEnabled: boolean;
@@ -81,6 +82,7 @@ function Composer({
   editorRef?: ComposerPromptEditorProps["editorRef"];
   placeholder?: string;
   placeholderSuffix?: ComposerPromptEditorProps["placeholderSuffix"];
+  caretSlot?: HTMLElement | null;
 }) {
   const [prompt, setPrompt] = useState({ value, cursor: value.length });
   return (
@@ -94,6 +96,7 @@ function Composer({
       disabled={disabled}
       placeholder={placeholder}
       placeholderSuffix={placeholderSuffix}
+      caretSlot={caretSlot}
       onChange={(...args) => {
         setPrompt({ value: args[0], cursor: args[1] });
         onChange?.(...args);
@@ -293,6 +296,37 @@ it.each([["e", false, false]])(
     expect(serializeEditorDoc(editor.state.doc).value).toBe(declinedCapture ? "`word`" : "word");
   },
 );
+
+it("draws the caret slot at the caret and keeps it out of the draft", async () => {
+  const slot = document.createElement("span");
+  slot.textContent = "spoken";
+  const onChange = vi.fn();
+  const view = (caretSlot: HTMLElement | null) => (
+    <Composer
+      value="Hello world"
+      richTextEnabled
+      skills={[]}
+      onChange={onChange}
+      caretSlot={caretSlot}
+    />
+  );
+  await using screen = await render(view(slot));
+  const editor = editorIn(screen.container);
+  const text = () => editor.view.dom.textContent;
+  expect(text()).toBe("Hello worldspoken");
+  // Dictated words are set apart from the word before them, so the slot is told to do the same.
+  expect(slot.hasAttribute("data-after-word")).toBe(true);
+
+  await act(() => editor.chain().focus().setTextSelection(7).run());
+  expect(text()).toBe("Hello spokenworld");
+  expect(slot.hasAttribute("data-after-word")).toBe(false);
+  await userEvent.keyboard("big ");
+  expect(text()).toBe("Hello big spokenworld");
+  expect(onChange.mock.lastCall?.[0]).toBe("Hello big world");
+
+  await screen.rerender(view(null));
+  expect(text()).toBe("Hello big world");
+});
 
 it("leaves an Escape the composer does not handle unclaimed for app commands", async () => {
   const reached: boolean[] = [];

@@ -204,6 +204,7 @@ import {
   ComposerLiveTranscript,
   ComposerSpeechControls,
   ComposerSpeechNotice,
+  createLiveTranscriptSlot,
 } from "./ComposerSpeechButton";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { shortcutLabelForCommand, type ShortcutMatchContext } from "../../keybindings";
@@ -2474,6 +2475,8 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const dictationLevelFloats =
     speechInput.state.phase === "recording" || speechInput.state.phase === "transcribing";
+  // The editor keeps this at its caret, so the words being dictated show where they will land.
+  const [liveTranscriptSlot] = useState(createLiveTranscriptSlot);
   // The stack holds this form and the cards a parent renders above it, so the meter clears them all.
   const [dictationPillHost, setDictationPillHost] = useState<HTMLElement | null>(null);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- finds the composer stack a parent renders, in the DOM
@@ -5168,9 +5171,10 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                     skills={selectedProviderSkills}
                     className={cn(
                       showMobilePendingAnswerActions && "max-sm:pb-12",
-                      // The words being dictated follow the draft, so it keeps no blank lines.
-                      dictationLevelFloats && "min-h-0",
+                      // The words being dictated end in a caret of their own.
+                      dictationLevelFloats && "caret-transparent",
                     )}
+                    caretSlot={dictationLevelFloats ? liveTranscriptSlot : null}
                     onChange={onPromptChangeStable}
                     onCommandKeyDown={onComposerCommandKeyStable}
                     onPageScrollKeyDown={onPageScrollKeyDown}
@@ -5242,9 +5246,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                 {dictationLevelFloats ? (
                   <ComposerLiveTranscript
                     ownerKey={questionAttachmentTarget ?? composerDraftTargetKey}
-                    draftEmpty={
-                      (activePendingProgress ? activePendingProgress.customAnswer : prompt) === ""
-                    }
+                    slot={liveTranscriptSlot}
                   />
                 ) : null}
                 {showMobilePendingAnswerActions ? (

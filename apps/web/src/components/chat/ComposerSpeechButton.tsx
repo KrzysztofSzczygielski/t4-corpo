@@ -7,10 +7,10 @@ import {
   useEffect,
   useEffectEvent,
   useLayoutEffect,
-  useRef,
   useState,
   type PointerEvent,
 } from "react";
+import { createPortal } from "react-dom";
 
 import { VoiceInputErrorPill } from "./VoiceInputErrorPill";
 import { VoiceLevelLine } from "./VoiceLevelLine";
@@ -302,8 +302,9 @@ export function ComposerDictationLevel(props: {
 
 const selectLiveText = ({ preview }: VoiceInputSessionActivity) => preview;
 
-/** Between words heard together, so a line fills in the order it was said. */
+/** Between words heard together, so a line fills in the order it was said; the rest join the last. */
 const LIVE_WORD_STEP_MS = 60;
+const LIVE_WORD_STEPS = 4;
 
 /** A heard word, faded in where it lands. One the model corrects later changes in place. */
 const LiveWord = memo(function LiveWord(props: { text: string; settled: boolean; delay: number }) {
@@ -322,49 +323,68 @@ const LiveWord = memo(function LiveWord(props: { text: string; settled: boolean;
   );
 });
 
-/** The words heard so far, shown while they are spoken; only this part re-renders for them. */
-export function ComposerLiveTranscript(props: { ownerKey: string; draftEmpty: boolean }) {
+/** What an editor keeps at its caret while `ComposerLiveTranscript` writes the heard words in it. */
+export function createLiveTranscriptSlot(): HTMLElement {
+  const slot = document.createElement("span");
+  slot.dataset.chatComposerLiveTranscript = "true";
+  // The finished transcript lands in the editor, which screen readers follow.
+  slot.ariaHidden = "true";
+  slot.className = "pointer-events-none data-after-word:before:content-['_']";
+  return slot;
+}
+
+/** Subscribes here so heard words never re-render the editor. */
+export function ComposerLiveTranscript(props: { ownerKey: string; slot: HTMLElement }) {
   const { session } = useRetainedVoiceInputSession(useVoiceTranscriptionDestination());
   const preview = useVoiceInputSessionActivity(session, props.ownerKey, selectLiveText);
   const { state } = useVoiceInputSessionSnapshot(session);
-  const ref = useRef<HTMLDivElement>(null);
+  return (
+    <LiveTranscriptWords
+      preview={preview}
+      recording={state.phase === "recording"}
+      slot={props.slot}
+    />
+  );
+}
+
+/** The words heard so far, where they will land in the draft. */
+export function LiveTranscriptWords(props: {
+  preview: VoiceInputSessionActivity["preview"];
+  recording: boolean;
+  slot: HTMLElement;
+}) {
+  const { preview, slot } = props;
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- keeps the newest words of a long dictation in view
   useLayoutEffect(() => {
-    if (preview && ref.current) ref.current.scrollTop = ref.current.scrollHeight;
-  }, [preview]);
+    const editor = slot.closest(".composer-tiptap");
+    const end = slot.lastElementChild;
+    if (!preview || !editor || !end) return;
+    const padding = Number.parseFloat(getComputedStyle(editor).paddingBottom);
+    const bottom = editor.getBoundingClientRect().bottom - padding;
+    editor.scrollTop += Math.max(0, end.getBoundingClientRect().bottom - bottom);
+  }, [preview, slot]);
   const words = preview ? [...(preview.committed + preview.tentative).matchAll(/\s*\S+/g)] : [];
-  const [heard, setHeard] = useState({ words: 0, before: 0 });
+  const [heard, setHeard] = useState({ words: words.length, before: words.length });
   // Adjusted during render, so new words mount knowing which of them came first.
   if (heard.words !== words.length)
     setHeard({ words: words.length, before: Math.min(heard.words, words.length) });
-  if (!preview || !words.length) return null;
-  return (
-    <div
-      ref={ref}
-      data-chat-composer-live-transcript="true"
-      // The finished transcript lands in the editor, which screen readers follow.
-      aria-hidden="true"
-      dir="auto"
-      className={cn(
-        "composer-tiptap relative max-h-52 overflow-y-auto leading-relaxed whitespace-pre-wrap wrap-break-word text-foreground",
-        // Starts on the empty draft's own line.
-        props.draftEmpty && "pointer-events-none -mt-[1lh]",
-      )}
-    >
+  return createPortal(
+    <>
       {words.map((word, index) => (
         <LiveWord
           // oxlint-disable-next-line react/no-array-index-key -- a word is where it is said; its text can be corrected
           key={index}
-          text={word[0]}
-          settled={word.index + word[0].length <= preview.committed.length}
-          delay={Math.max(0, index - heard.before) * LIVE_WORD_STEP_MS}
+          text={index ? word[0] : word[0].trimStart()}
+          settled={word.index + word[0].length <= (preview?.committed.length ?? 0)}
+          delay={Math.min(LIVE_WORD_STEPS, Math.max(0, index - heard.before)) * LIVE_WORD_STEP_MS}
         />
       ))}
-      {state.phase === "recording" ? (
+      {props.recording ? (
         // Where the next word lands.
         <span className="ms-0.5 inline-block h-[1.1em] w-0.5 animate-status-pulse rounded-full bg-primary align-text-bottom motion-reduce:animate-none" />
       ) : null}
-    </div>
+    </>,
+    slot,
   );
 }
 

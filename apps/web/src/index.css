@@ -507,6 +507,11 @@ html[data-mobile-composer-route-transition="true"]::view-transition-old(t3-mobil
   text-shadow: 0 0 12px var(--read-aloud-glow);
 }
 
+/* Room for that glow. Without it, what shines past the letters stays behind as it moves on. */
+[data-read-aloud-highlights] {
+  text-shadow: 0 0 12px transparent;
+}
+
 [data-read-aloud-highlights] ::highlight(t3-read-aloud-word) {
   color: var(--read-aloud-word-foreground);
   background-color: var(--read-aloud-word);

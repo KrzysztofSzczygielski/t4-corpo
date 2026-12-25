@@ -143,6 +143,7 @@ function HighlightTiming() {
   const seconds = new Intl.NumberFormat(locale, {
     style: "unit",
     unit: "second",
+    unitDisplay: "narrow",
     minimumFractionDigits: 2,
     signDisplay: "exceptZero",
   });
@@ -165,7 +166,9 @@ function HighlightTiming() {
             <BarButton label={gt`Highlight earlier`} onClick={() => shift(-step)}>
               <MinusIcon />
             </BarButton>
-            <span className="w-14 text-center tabular-nums">{seconds.format(delay / 1000)}</span>
+            <span className="min-w-14 whitespace-nowrap text-center tabular-nums">
+              {seconds.format(delay / 1000)}
+            </span>
             <BarButton label={gt`Highlight later`} onClick={() => shift(step)}>
               <PlusIcon />
             </BarButton>
