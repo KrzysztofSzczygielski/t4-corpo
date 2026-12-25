@@ -170,17 +170,20 @@ describe("claudeProgramReader", () => {
     };
   });
 
-  it.effect("follows a bare command name through PATH", () =>
-    Effect.scoped(
-      Effect.gen(function* () {
-        const { bin, update } = yield* makeInstall;
-        const readProgram = yield* claudeProgramReader("claude", { PATH: bin });
-        const startedFrom = yield* readProgram;
-        expect(startedFrom).toBeDefined();
-        expect(claudeProgramWasReplaced(startedFrom, yield* readProgram)).toBe(false);
-        update();
-        expect(claudeProgramWasReplaced(startedFrom, yield* readProgram)).toBe(true);
-      }),
-    ).pipe(Effect.provide(NodeServices.layer)),
+  // A Windows install is one program without a link, so its path never tells an update.
+  it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+    "follows a bare command name through PATH",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const { bin, update } = yield* makeInstall;
+          const readProgram = yield* claudeProgramReader("claude", { PATH: bin });
+          const startedFrom = yield* readProgram;
+          expect(startedFrom).toBeDefined();
+          expect(claudeProgramWasReplaced(startedFrom, yield* readProgram)).toBe(false);
+          update();
+          expect(claudeProgramWasReplaced(startedFrom, yield* readProgram)).toBe(true);
+        }),
+      ).pipe(Effect.provide(NodeServices.layer)),
   );
 });

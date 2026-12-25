@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- a junction, which FileSystem.symlink cannot make
+import * as NodeFS from "node:fs";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
@@ -14,6 +17,10 @@ const discoverClaudeSkills = (
   discoverSkills(config, cwd, environment).pipe(
     Effect.provideService(HostProcess.Platform, "win32"),
   );
+
+// Windows lets everyone make a junction, but a symbolic link only with extra rights.
+const linkDirectory = (target: string, link: string) =>
+  NodeFS.symlinkSync(target, link, "junction");
 
 const writeSkill = Effect.fn(function* (
   skillsDir: string,
@@ -199,7 +206,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
       const managedInstall = path.join(configDir, "plugins", "managed");
       yield* fs.makeDirectory(path.join(workspace, ".git"), { recursive: true });
       yield* fs.makeDirectory(nestedWorkspace, { recursive: true });
-      yield* fs.symlink(workspace, aliasedWorkspace);
+      linkDirectory(workspace, aliasedWorkspace);
       for (const install of [userInstall, projectInstall, localInstall, managedInstall]) {
         yield* writeSkill(path.join(install, "skills"), "review", "# Review");
       }
@@ -309,7 +316,7 @@ it.layer(NodeServices.layer)("discoverClaudeSkills", (it) => {
         localSettings,
       );
       const linkedWorktree = path.join(tempDir, "linked-worktree");
-      yield* fs.symlink(worktree, linkedWorktree);
+      linkDirectory(worktree, linkedWorktree);
       assert.deepEqual(
         yield* discoverClaudeSkills({ homePath: configDir }, linkedWorktree),
         localSettings,

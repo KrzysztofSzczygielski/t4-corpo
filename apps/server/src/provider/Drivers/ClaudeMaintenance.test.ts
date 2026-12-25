@@ -33,7 +33,8 @@ const snapshot: ServerProvider = {
 
 const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   install: "native" | "xdgNative" | "npm" | "wrapper" = "native",
-  platform: NodeJS.Platform = "linux",
+  // Paths and PATH are the host's own, so the default layout is too.
+  platform: NodeJS.Platform = HostProcess.Platform.defaultValue() === "win32" ? "win32" : "linux",
   programFiles?: string,
 ) {
   const fs = yield* FileSystem.FileSystem;
@@ -41,7 +42,13 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
   const directory = yield* fs.makeTempDirectoryScoped();
   const binaryPath =
     install === "npm"
-      ? path.join(directory, "lib/node_modules/@anthropic-ai/claude-code/cli.js")
+      ? // npm's Windows shim sits beside node_modules.
+        path.join(
+          directory,
+          platform === "win32"
+            ? "npm/claude.cmd"
+            : "lib/node_modules/@anthropic-ai/claude-code/cli.js",
+        )
       : path.join(directory, ".local/bin", platform === "win32" ? "claude.exe" : "claude");
   // Unix native installs link the launcher to a versioned binary; Windows places a real .exe.
   const realBinaryPath =
@@ -67,8 +74,13 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
       : platform === "darwin"
         ? "/Library/Application Support/ClaudeCode"
         : "/etc/claude-code";
-  const npmPath = path.join(directory, "bin/npm");
+  const npmPath = path.join(directory, platform === "win32" ? "bin/npm.cmd" : "bin/npm");
   if (install === "npm") {
+    if (platform === "win32") {
+      const packageDirectory = path.join(directory, "npm/node_modules/@anthropic-ai/claude-code");
+      yield* fs.makeDirectory(packageDirectory, { recursive: true });
+      yield* fs.writeFileString(path.join(packageDirectory, "package.json"), "{}");
+    }
     yield* fs.makeDirectory(path.dirname(npmPath), { recursive: true });
     yield* fs.writeFileString(npmPath, "#!/bin/sh\n");
     yield* fs.chmod(npmPath, 0o755);
@@ -111,10 +123,15 @@ const fixture = Effect.fn("ClaudeMaintenance.test.fixture")(function* (
       Effect.provideService(
         ChildProcessSpawner.ChildProcessSpawner,
         ChildProcessSpawner.make((command) => {
-          if (!ChildProcess.isStandardCommand(command) || command.command !== npmPath) {
+          if (!ChildProcess.isStandardCommand(command)) {
             return Effect.die("version checks may only ask npm");
           }
-          npmProbes.push(command.args.map(String));
+          // A `.cmd` runs through the Windows shell as one line, each word quoted and escaped.
+          const [program, ...args] = command.options.shell
+            ? Array.from(command.command.matchAll(/\^"(.*?)\^"/g), (word) => word[1]!)
+            : [command.command, ...command.args.map(String)];
+          if (program !== npmPath) return Effect.die("version checks may only ask npm");
+          npmProbes.push(args);
           return Effect.succeed(
             ChildProcessSpawner.makeHandle({
               pid: ChildProcessSpawner.ProcessId(1),

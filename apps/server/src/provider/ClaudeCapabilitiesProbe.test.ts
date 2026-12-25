@@ -1,3 +1,6 @@
+// oxlint-disable effecttsgo/node-builtin-import -- removal with retries, which FileSystem lacks
+import * as NodeFS from "node:fs";
+
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import {
   ClaudeSettings,
@@ -19,6 +22,16 @@ import {
 } from "./ClaudeProvider.ts";
 
 const hostPath = process.env.PATH;
+
+// Windows refuses to remove the folder a program works in until that program is gone.
+const makeWorkspace = Effect.gen(function* () {
+  const fileSystem = yield* FileSystem.FileSystem;
+  return yield* Effect.acquireRelease(fileSystem.makeTempDirectory(), (directory) =>
+    Effect.promise(() =>
+      NodeFS.promises.rm(directory, { recursive: true, maxRetries: 10, retryDelay: 50 }),
+    ),
+  );
+});
 
 const decodeClaudeSettings = Schema.decodeEffect(ClaudeSettings);
 
@@ -118,8 +131,7 @@ it("drops strict MCP mode, and only that, next to an administrator's managed-mcp
 
 it.effect("keeps the machine's slash commands while a workspace probe fails", () =>
   Effect.gen(function* () {
-    const fileSystem = yield* FileSystem.FileSystem;
-    const workspace = yield* fileSystem.makeTempDirectoryScoped();
+    const workspace = yield* makeWorkspace;
     const binaryPath = yield* writeFakeClaudeCli(
       workspace,
       "claude-timeout",
@@ -142,8 +154,7 @@ it.effect("keeps the machine's slash commands while a workspace probe fails", ()
 it.effect("keeps slash commands whose argument hint Claude Code sends as an array", () =>
   Effect.gen(function* () {
     // Claude Code 2.1.80 sends a plugin's unquoted `argument-hint: [setup|restore|status]` this way.
-    const fileSystem = yield* FileSystem.FileSystem;
-    const workspace = yield* fileSystem.makeTempDirectoryScoped();
+    const workspace = yield* makeWorkspace;
     const binaryPath = yield* writeFakeClaudeCli(
       workspace,
       "claude-array-hint",
@@ -178,7 +189,7 @@ it.effect("passes only launch --settings API auth to the probe, in a private fil
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
-    const workspace = yield* fileSystem.makeTempDirectoryScoped();
+    const workspace = yield* makeWorkspace;
     const capturePath = path.join(workspace, "capture.json");
     const binaryPath = yield* writeFakeClaudeCli(
       workspace,
@@ -220,7 +231,7 @@ it.effect("passes only launch --settings API auth to the probe, in a private fil
 
 it.effect("keeps the launch --settings endpoint when Claude Code cannot report its settings", () =>
   Effect.gen(function* () {
-    const workspace = yield* (yield* FileSystem.FileSystem).makeTempDirectoryScoped();
+    const workspace = yield* makeWorkspace;
     const launchArgs = `--settings '${JSON.stringify({ env: { ANTHROPIC_BASE_URL: "http://127.0.0.1:1" } })}'`;
     const probeWith = Effect.fn("ClaudeCapabilitiesProbe.test.probeWith")(function* (
       name: string,
