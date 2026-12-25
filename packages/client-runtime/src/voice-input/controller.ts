@@ -5,7 +5,9 @@ import {
   type MarkedText,
 } from "../errors/translatable.ts";
 import * as Schema from "effect/Schema";
+import type { SpeechStreamText } from "@t3tools/contracts";
 import { replaceTextRange } from "@t3tools/shared/composerTrigger";
+import { isSentenceOpen } from "@t3tools/shared/speech";
 
 import {
   VoiceTranscriptionError,
@@ -139,6 +141,11 @@ export type VoiceInputControllerDependencies = {
       ) => Promise<string> | null)
     | undefined;
   readonly onPostProcessingError?: (error: unknown) => void;
+  /**
+   * An editor that has already put the words heard so far into the draft takes the last ones too.
+   * False leaves them to `commitDraft`.
+   */
+  readonly takeTranscript?: (transcript: string) => boolean;
   /** An editor with uncommitted input can defer the final draft read until that input settles. */
   readonly waitForDraft?: (signal: AbortSignal) => Promise<void> | undefined;
   readonly readDraft: () => VoiceDraftSnapshot | null;
@@ -187,6 +194,34 @@ function mapPosition(before: string, text: string, position: number, suffixFirst
   return text.length - suffix;
 }
 
+/** An utterance is given an end mark even when its sentence goes on after it, which this removes. */
+function dropEndMark(transcript: string, left: string, right: string): string {
+  const next = /^[^\S\n]*(\S)/u.exec(right)?.[1];
+  const words = transcript.replace(/[.!?…]+$/u, "");
+  if (!next || words === transcript || !/[\p{L}\p{N}]$/u.test(words)) return transcript;
+  // After only a few words a capital is a name in the same sentence more often than a new one.
+  const goesOn =
+    /[\p{Ll}\p{N}\p{Pd}.,;:!?…)\]}”»]/u.test(next) ||
+    (isSentenceOpen(left.slice(left.lastIndexOf("\n") + 1)) &&
+      words.trim().split(/\s+/).length <= 3);
+  return goesOn ? words : transcript;
+}
+
+/** What puts `transcript` between `left` and `right`, with the spaces it needs there. */
+export function fitTranscript(
+  transcript: string,
+  left: string,
+  right: string,
+  locale: string,
+): string {
+  const text = left + right;
+  const draft = { ownerKey: "", text, selection: { start: left.length, end: left.length } };
+  const result = resolveTranscriptCommit(draft, draft, transcript, locale);
+  return result.kind === "commit"
+    ? result.text.slice(left.length, result.text.length - right.length)
+    : "";
+}
+
 export function resolveTranscriptCommit(
   captured: VoiceDraftSnapshot,
   current: VoiceDraftSnapshot | null,
@@ -198,8 +233,8 @@ export function resolveTranscriptCommit(
     return { kind: "stale" };
   }
 
-  const replacement = transcript.trim();
-  if (replacement.length === 0) {
+  const spoken = transcript.trim();
+  if (spoken.length === 0) {
     return { kind: "empty" };
   }
 
@@ -207,23 +242,32 @@ export function resolveTranscriptCommit(
   // An edit made while recording (a citation, a paste) is never replaced. The edit's position is
   // ambiguous over repeated text, so insert after the selection under both extreme alignments.
   const unchanged = text === captured.text;
-  const end = unchanged
+  let end = unchanged
     ? captured.selection.end
     : Math.max(
         mapPosition(captured.text, text, captured.selection.end, false),
         mapPosition(captured.text, text, captured.selection.end, true),
       );
-  const start = unchanged ? captured.selection.start : end;
+  let start = unchanged ? captured.selection.start : end;
   const pasteSpansStart = edit === "paste" && selection.start < start && selection.end > start;
+  // Double-clicking a word can select the space after it, which the words put there need too.
+  const selectionEnd = end;
+  while (start < end && /\s/.test(text[end - 1]!)) end -= 1;
+  while (start < end && /\s/.test(text[start]!)) start += 1;
   const isEmptySelection = start === end;
   const language = locale.split(/[-_]/)[0]!.toLowerCase();
+  const caret = pasteSpansStart ? selection.end : start;
+  const replacement = dropEndMark(
+    spoken,
+    text.slice(0, caret),
+    text.slice(isEmptySelection ? caret : end),
+  );
   let insertion = replacement;
   if (isEmptySelection && !WORD_SPACELESS_LANGUAGES.has(language)) {
     const auto = language === "auto";
     // Auto has no resolved locale: space known word-separated scripts without changing CJK.
     // Bengali and Devanagari vowel signs also match \p{M}; (?!\p{M}) keeps the base match linear,
     // and (?!\p{Pd}) keeps a Hebrew maqaf (a dash, not a word end) joined to the next word.
-    const caret = pasteSpansStart ? selection.end : start;
     let leftBase = caret;
     while (leftBase > 0 && /\p{M}/u.test(text[leftBase - 1]!)) leftBase -= 1;
     const left = text.slice(Math.max(0, leftBase - 3), caret);
@@ -251,14 +295,14 @@ export function resolveTranscriptCommit(
           replacement,
         )) &&
       (leftEdge.test(left) || (closesQuote.test(left) && !/^\p{P}/u.test(replacement))) &&
-      (!right || /^\s/.test(right));
+      (!right || /^[.,;:!?…)\]}]*(?:\s|$)/u.test(right));
     const rightNeedsBoundary =
       (!auto ||
         /(?![\p{M}\p{Pd}])[\p{Script=Latin}\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Hebrew}\p{Script=Hangul}\p{Script=Bengali}\p{Script=Devanagari}\p{Script=Arabic}\p{N}]\p{M}*$/u.test(
           replacement,
         )) &&
       (rightEdge.test(right) || opensQuote.test(right)) &&
-      (!left || /\s$/.test(left));
+      /(?:^|\s)[([{"„“«]*$/u.test(left);
     insertion = `${leftNeedsBoundary ? " " : ""}${replacement}${rightNeedsBoundary ? " " : ""}`;
   }
 
@@ -275,7 +319,8 @@ export function resolveTranscriptCommit(
   const result = replaceTextRange(text, start, end, insertion);
   // A selection's end is exclusive. Never expand it across the transcript, or the next paste
   // can erase the spoken words. A range split by the insertion becomes a caret after it.
-  const after = (position: number) => result.cursor + Math.max(0, position - end);
+  const after = (position: number) =>
+    result.cursor + (position > selectionEnd ? position - end : 0);
   return {
     kind: "commit",
     text: result.text,
@@ -286,6 +331,16 @@ export function resolveTranscriptCommit(
           ? selection
           : { start: result.cursor, end: result.cursor },
   };
+}
+
+/** The line in front of the caret as it reads, without Markdown marks. */
+export function textBeforeCaret({ text, selection }: Omit<VoiceDraftSnapshot, "ownerKey">): string {
+  return text
+    .slice(0, selection.start)
+    .replace(/^[^]*\n/u, "")
+    .replace(/^(?:\s|(?:[-*+>]|#{1,6}|\d+[.)]|\[[ xX]\])\s)+/u, "")
+    .replace(/\[([^\]]*)\]\([^)]*\)/gu, "$1")
+    .replace(/[*_`~]/gu, "");
 }
 
 type VoiceInputSession = {
@@ -404,6 +459,39 @@ export class VoiceInputController {
 
   get currentState(): VoiceInputState {
     return this.state;
+  }
+
+  get locale(): string {
+    return this.transcription?.locale ?? "auto";
+  }
+
+  /** Whether the words said from now on can be told from the ones before them. */
+  get canMove(): boolean {
+    return this.transcription?.streaming?.move !== undefined;
+  }
+
+  /** The words being said as the draft will get them, so none of what is shown changes there. */
+  fitLiveText({ committed, tentative }: SpeechStreamText): SpeechStreamText {
+    const draft = this.capturedDraft;
+    if (!draft) return { committed, tentative };
+    const { start, end } = draft.selection;
+    const words = committed + tentative;
+    const kept = dropEndMark(words, draft.text.slice(0, start), draft.text.slice(end)).length;
+    return { committed: committed.slice(0, kept), tentative: words.slice(committed.length, kept) };
+  }
+
+  /** The words still to come land where the draft's selection is now. Gives the text before it. */
+  rebaseDraft(): string {
+    const draft = this.dependencies.readDraft();
+    if (draft && draft.ownerKey === this.capturedDraft?.ownerKey) this.capturedDraft = draft;
+    return this.capturedDraft ? textBeforeCaret(this.capturedDraft) : "";
+  }
+
+  /** Only the words said from now on land there. False once the recording has ended. */
+  move(): boolean {
+    if (this.state.phase !== "recording") return false;
+    this.transcription?.streaming?.move?.(this.rebaseDraft());
+    return true;
   }
 
   async start(): Promise<void> {
@@ -751,8 +839,15 @@ export class VoiceInputController {
         await pendingInput;
         if (!this.isCurrent(operationToken)) return;
       }
+      if (this.dependencies.takeTranscript?.(transcript)) {
+        this.dependencies.onDraftCommitted?.();
+        this.setState(IDLE_STATE);
+        return;
+      }
+      // The last words from before a move can correct the draft while it is being finished.
+      const placedDraft = this.capturedDraft;
       const result = resolveTranscriptCommit(
-        capturedDraft,
+        placedDraft,
         this.dependencies.readDraft(),
         transcript,
         transcription.locale,
@@ -772,7 +867,7 @@ export class VoiceInputController {
 
       const { locale } = transcription;
       this.dependencies.commitDraft(result.text, result.selection, (draft, edit) =>
-        resolveTranscriptCommit(capturedDraft, draft, transcript, locale, edit),
+        resolveTranscriptCommit(placedDraft, draft, transcript, locale, edit),
       );
       this.dependencies.onDraftCommitted?.();
       this.setState(IDLE_STATE);

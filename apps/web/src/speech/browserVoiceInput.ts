@@ -45,7 +45,11 @@ export function createBrowserVoiceInputPlatform(input: {
   readonly getPartialText?: () => boolean;
   readonly getMicrophoneId: () => string | Promise<string>;
   readonly onLevel: (level: number) => void;
+  /** The text in front of the words, read when their stream opens. */
+  readonly getPlace?: () => string;
   readonly onText: (text: SpeechStreamText) => void;
+  /** The finished words of a place that a `move` left, one call for each. */
+  readonly onPassage?: (text: string) => void;
   readonly onError: (failure: VoiceInputFailure) => void;
 }) {
   return createBrowserPcmCapture(input, async (options, canStream, recording) => {
@@ -147,19 +151,23 @@ export function createBrowserVoiceInputPlatform(input: {
     if (!canStream()) return batch;
     const url = await runEnvironmentSpeech(getEnvironmentSpeechStreamUrl(input.prepared), options);
     if (!canStream()) return batch;
+    const before = status.supportsStreamMoves ? input.getPlace?.() : undefined;
+    const { move, ...streaming } = openSpeechStream({
+      url,
+      canSend: input.hasAudioConsent,
+      options: recordingOptions,
+      audioEncoding: status.supportsStreamPcm16 ? "pcm16" : "float32",
+      partialText: input.getPartialText?.() ?? true,
+      ...(before ? { before } : {}),
+      signal: options.signal,
+      onText: input.onText,
+      onPassage: input.onPassage,
+      onError: (error) => input.onError(messageFromError(error)),
+    });
     return {
       locale: nativeStreaming ? language : batchLocale,
       transcribe: transcribeRecording,
-      streaming: openSpeechStream({
-        url,
-        canSend: input.hasAudioConsent,
-        options: recordingOptions,
-        audioEncoding: status.supportsStreamPcm16 ? "pcm16" : "float32",
-        partialText: input.getPartialText?.() ?? true,
-        signal: options.signal,
-        onText: input.onText,
-        onError: (error) => input.onError(messageFromError(error)),
-      }),
+      streaming: status.supportsStreamMoves ? { ...streaming, move } : streaming,
     };
   });
 }

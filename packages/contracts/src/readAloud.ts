@@ -49,6 +49,8 @@ export const ReadAloudSettings = Schema.Struct({
   speed: Schema.Number.check(Schema.isBetween({ minimum: 0.7, maximum: 2 })),
   language: Schema.String.check(Schema.isMinLength(2), Schema.isMaxLength(16)),
   skipCodeBlocks: Schema.Boolean,
+  /** Reads each reply as soon as it is finished, without a click. */
+  automatic: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(false))),
   backgroundPlayback: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   /**
    * Milliseconds the highlight waits for its sound, for outputs that play later than they say, such
@@ -74,6 +76,7 @@ export const DEFAULT_READ_ALOUD_SETTINGS: ReadAloudSettings = {
   speed: 1,
   language: "auto",
   skipCodeBlocks: true,
+  automatic: false,
   backgroundPlayback: true,
   highlightDelay: null,
 };

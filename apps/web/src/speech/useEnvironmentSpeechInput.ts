@@ -129,6 +129,8 @@ type HookInput = {
   /** True for editors that show live text in a part of their own, which reads it from the session. */
   readonly streamsText?: boolean | undefined;
   readonly allowDraftEdits?: boolean;
+  /** An editor that makes the words heard so far text when its draft is changed during a recording. */
+  readonly words?: VoiceInputTarget["words"];
   /** True for editors that draw the microphone level from this hook; each level re-renders them. */
   readonly readsLevel?: boolean | undefined;
   /** False keeps the transcript off the cleanup provider even when cleanup is on; the model test uses it. */
@@ -427,6 +429,7 @@ export function useEnvironmentSpeechInput(input: HookInput) {
     const live = () => mountedRef.current && latestRef.current.input.ownerKey === owner;
     return {
       ownerKey: owner,
+      words: rawAudio ? undefined : latestRef.current.input.words,
       attachRecording: rawAudio
         ? async (uri, { signal }) => {
             const response = await fetch(uri, { signal });

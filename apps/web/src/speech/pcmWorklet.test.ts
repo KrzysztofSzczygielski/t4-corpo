@@ -1,6 +1,18 @@
 import { expect, it, vi } from "vite-plus/test";
 
-it("meters microphone-only capture like transcription without emitting PCM", async () => {
+class Worklet {
+  readonly port = {
+    onmessage: null as ((event: { data: string }) => void) | null,
+    postMessage: vi.fn<(data: unknown) => void>(),
+  };
+  process(_inputs: Float32Array[][]): boolean {
+    return true;
+  }
+}
+type Processor = new (options?: { processorOptions: { meterOnly: boolean } }) => Worklet;
+
+/** The processor as the audio thread runs it, whose globals stay until the test ends. */
+async function audioThread(sampleRate: number) {
   using globals = new DisposableStack();
   const setGlobal = (name: string, value: unknown) => {
     const original = Object.getOwnPropertyDescriptor(globalThis, name);
@@ -10,22 +22,21 @@ it("meters microphone-only capture like transcription without emitting PCM", asy
     });
     Object.defineProperty(globalThis, name, { value, configurable: true, writable: true });
   };
-  class Worklet {
-    readonly port = {
-      onmessage: null as ((event: { data: string }) => void) | null,
-      postMessage: vi.fn<(data: unknown) => void>(),
-    };
-    process(_inputs: Float32Array[][]): boolean {
-      return true;
-    }
-  }
-  let Processor!: new (options?: { processorOptions: { meterOnly: boolean } }) => Worklet;
-  setGlobal("sampleRate", 48_000);
+  let Processor!: Processor;
+  setGlobal("sampleRate", sampleRate);
   setGlobal("AudioWorkletProcessor", Worklet);
-  setGlobal("registerProcessor", (_name: string, processor: typeof Processor) => {
-    Processor = processor;
+  setGlobal("registerProcessor", (_name: string, registered: Processor) => {
+    Processor = registered;
   });
+  vi.resetModules();
   await import("./pcmWorklet");
+  const installed = globals.move();
+  return { Processor, [Symbol.dispose]: () => installed.dispose() };
+}
+
+it("meters microphone-only capture like transcription without emitting PCM", async () => {
+  using thread = await audioThread(48_000);
+  const { Processor } = thread;
   const transcription = new Processor();
   const microphone = new Processor({ processorOptions: { meterOnly: true } });
   transcription.port.onmessage?.({ data: "start" });
@@ -61,4 +72,46 @@ it("meters microphone-only capture like transcription without emitting PCM", asy
   );
   microphone.port.onmessage?.({ data: "stop" });
   expect(microphone.port.postMessage).toHaveBeenLastCalledWith("stopped");
+});
+
+it("starts a recording with all that was heard since the microphone's first sound", async () => {
+  using thread = await audioThread(16_000);
+  const capture = new thread.Processor();
+  const sent = () => capture.port.postMessage.mock.calls.map(([data]) => data);
+  const heard = () =>
+    sent()
+      .filter((data) => data instanceof Float32Array)
+      .flatMap((pcm) => [...pcm]);
+  const hear = (level: number) => capture.process([[new Float32Array(800).fill(level)]]);
+
+  hear(0.5);
+  capture.port.onmessage?.({ data: "listen" });
+  // Digital silence is a microphone that is still opening; a quiet room is never this quiet.
+  hear(0);
+  expect(sent()).toEqual([]);
+  for (const level of [0.25, 0, 0.125]) hear(level);
+  expect(sent()).toEqual(["live"]);
+
+  capture.port.onmessage?.({ data: "start" });
+  hear(0.0625);
+  capture.port.onmessage?.({ data: "stop" });
+  expect(heard()).toEqual(
+    [0.25, 0, 0.125, 0.0625].flatMap((level) => Array.from({ length: 800 }, () => level)),
+  );
+  expect(sent().at(-1)).toBe("stopped");
+  // Nothing keeps a finished processor alive.
+  expect(hear(0.5)).toBe(false);
+});
+
+it("records silence once started, though the microphone never gave a sound", async () => {
+  using thread = await audioThread(16_000);
+  const capture = new thread.Processor();
+  capture.port.onmessage?.({ data: "listen" });
+  capture.process([[new Float32Array(1_600)]]);
+  capture.port.onmessage?.({ data: "start" });
+  capture.process([[new Float32Array(1_600)]]);
+  const pcm = capture.port.postMessage.mock.calls
+    .map(([data]) => data)
+    .filter((data) => data instanceof Float32Array);
+  expect(pcm).toEqual([new Float32Array(1_600)]);
 });

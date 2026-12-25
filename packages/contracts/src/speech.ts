@@ -294,6 +294,8 @@ const SupportedSpeechStatus = Schema.Struct({
    * its start message. Uploads are separate: the environment's `voicePcm16` capability covers them.
    */
   supportsStreamPcm16: Schema.optionalKey(Schema.Boolean),
+  /** The same socket reads `move`, which sends the words after it to another place. */
+  supportsStreamMoves: Schema.optionalKey(Schema.Boolean),
   /** Preparing the selected model can share its load with a recording that starts meanwhile. */
   supportsConcurrentPreparation: Schema.optionalKey(Schema.Boolean),
   supportsTranslation: Schema.Boolean,
@@ -409,6 +411,7 @@ Preserve the original language, wording, word order, answers, numbers, and negat
 export const SPEECH_STREAM_PATH = "/ws/voice";
 const SPEECH_SAMPLE_RATE = 16_000;
 export const SPEECH_STREAM_MAX_CHUNK_BYTES = SPEECH_SAMPLE_RATE * 4;
+export const SPEECH_STREAM_MAX_CONTEXT_CHARS = 200;
 
 /** 16 kHz mono little-endian samples. Float32 is the default every server accepts. */
 export const SpeechAudioEncoding = Schema.Literals(["float32", "pcm16"]);
@@ -424,6 +427,15 @@ export const SpeechStreamCommand = Schema.Union([
     /** False acknowledges each chunk with `text: null`, for clients that show no live text. */
     partialText: Schema.Boolean.pipe(Schema.withDecodingDefault(Effect.succeed(true))),
   }),
+  /**
+   * The words in the audio after this go to another place, and those before it are a passage of
+   * their own. Only for an environment whose speech status advertises `supportsStreamMoves`.
+   */
+  Schema.Struct({
+    type: Schema.Literal("move"),
+    /** The end of the text in front of the place, which the words there may go on from. */
+    before: Schema.String.check(Schema.isMaxLength(SPEECH_STREAM_MAX_CONTEXT_CHARS)),
+  }),
   Schema.Struct({ type: Schema.Literal("finish") }),
 ]);
 
@@ -438,9 +450,16 @@ export const SpeechStreamEvent = Schema.Union([
   Schema.Struct({
     type: Schema.Literal("update"),
     revision: Schema.Int,
+    /** What was said since the last passage reported. */
     text: Schema.NullOr(SpeechStreamText),
+    /** The finished words of each place that a `move` left, in order; empty ones included. */
+    passages: Schema.optionalKey(Schema.Array(Schema.String)),
   }),
-  Schema.Struct({ type: Schema.Literal("finished"), text: Schema.String }),
+  Schema.Struct({
+    type: Schema.Literal("finished"),
+    text: Schema.String,
+    passages: Schema.optionalKey(Schema.Array(Schema.String)),
+  }),
   Schema.Struct({ type: Schema.Literal("error"), message: Schema.String }),
 ]);
 export type SpeechStreamEvent = typeof SpeechStreamEvent.Type;

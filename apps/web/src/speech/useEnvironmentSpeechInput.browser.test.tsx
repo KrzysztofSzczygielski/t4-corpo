@@ -21,6 +21,11 @@ import { VoiceInputSetup } from "../components/chat/VoiceInputSetup";
 import type { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
 import { useEnvironmentSpeechInput } from "./useEnvironmentSpeechInput";
 import {
+  followVoiceInput,
+  type DictatedWords,
+  type DictatedWordsEditor,
+} from "./voiceInputSession";
+import {
   chooseAudioDestination,
   chooseTranscriptCleanup,
   bindAudioGrant,
@@ -58,10 +63,18 @@ const mocks = vi.hoisted(() => ({
   transcripts: [] as Array<string | Error>,
   committed: vi.fn(),
   draft: "",
+  selection: undefined as { start: number; end: number } | undefined,
   appleSpeech: false,
   storedDraft: "" as string | null,
   renders: 0,
   onLevel: undefined as ((level: number) => void) | undefined,
+  /** Set for a recording whose words arrive while they are said. */
+  stream: null as null | {
+    moves: string[];
+    hear: (words: string) => void;
+    finishPassage: (words: string) => void;
+    finish: Promise<string>;
+  },
 }));
 
 vi.mock("../components/sidebar/mainAppLocation", () => ({
@@ -218,14 +231,26 @@ function mockPlatform(
       prepareToRecordAsync: async () => {
         mocks.microphoneRequests.push(environmentId);
       },
-      record() {},
+      // The stream opens once audio flows.
+      record: () => void mocks.stream?.moves.push(input.getPlace?.() ?? ""),
       stop: async () => {},
     },
     transcriber: {
       prepare: async () => {
         mocks.recordingOptions.push(input.getTranscriptionOptions());
+        const { stream } = mocks;
+        if (stream) {
+          stream.hear = (words) => input.onText({ committed: words, tentative: "" });
+          stream.finishPassage = (words) => input.onPassage?.(words);
+        }
         return {
           locale: "en",
+          streaming: stream
+            ? {
+                move: (before: string) => stream.moves.push(before),
+                finish: () => stream.finish,
+              }
+            : undefined,
           transcribe: async () => {
             mocks.transcribeCalls.push(
               input.cloudProvider
@@ -278,8 +303,10 @@ function setup(options: { readonly destination?: string | null } = {}) {
   mocks.transcripts = [];
   mocks.committed.mockClear();
   mocks.draft = "";
+  mocks.selection = undefined;
   mocks.appleSpeech = false;
   mocks.storedDraft = "";
+  mocks.stream = null;
 }
 
 function setDestination(environmentId: string | null) {
@@ -296,8 +323,10 @@ function Probe(props: {
   readonly ownerKey?: string;
   readonly persistent?: boolean;
   readonly acceptsAudio?: boolean;
+  readonly words?: DictatedWordsEditor;
 }) {
   const value = useEnvironmentSpeechInput({
+    words: props.words,
     environmentId: THREAD_ENV as EnvironmentId,
     projectId: props.projectId as ProjectId | undefined,
     projectName: props.projectName,
@@ -316,7 +345,7 @@ function Probe(props: {
       : undefined,
     readDraft: () => ({
       text: mocks.draft,
-      selection: { start: mocks.draft.length, end: mocks.draft.length },
+      selection: mocks.selection ?? { start: mocks.draft.length, end: mocks.draft.length },
     }),
     commitDraft: mocks.committed,
   });
@@ -747,6 +776,19 @@ it("does not re-render the recording editor for microphone levels", async () => 
   expect(mocks.renders).toBe(renders);
 });
 
+it("tells while something is dictated, so nothing is read aloud over it", async () => {
+  setup({ destination: THREAD_ENV });
+  const told: boolean[] = [];
+  using _following = {
+    [Symbol.dispose]: followVoiceInput((active) => void told.push(active)),
+  };
+  await using _screen = await render(<Probe />);
+  await act(() => mocks.voice.start());
+  expect(told.at(-1)).toBe(true);
+  await act(() => mocks.voice.stop());
+  expect(told.at(-1)).toBe(false);
+});
+
 it("retries the saved dictation after switching to an audio model", async () => {
   setup({ destination: "env-a" });
   mocks.transcripts = [new Error("Offline"), "recovered"];
@@ -815,4 +857,104 @@ it("keeps a raw recording in its thread draft while a question prompt takes the 
   } finally {
     localStorage.removeItem(key);
   }
+});
+
+async function dictateInto(draft: string, caret: number) {
+  setup({ destination: "env-a" });
+  mocks.draft = draft;
+  mocks.selection = { start: caret, end: caret };
+  const finish = Promise.withResolvers<string>();
+  const stream = {
+    moves: [] as string[],
+    hear: (_words: string) => {},
+    finishPassage: (_words: string) => {},
+    finish: finish.promise,
+  };
+  mocks.stream = stream;
+  const connected = Promise.withResolvers<DictatedWords>();
+  const editor = {
+    connect: connected.resolve,
+    begin: vi.fn(),
+    settle: vi.fn(),
+    flush: vi.fn(),
+  };
+  const screen = await render(<Probe words={editor} />);
+  await act(() => mocks.voice.start());
+  return {
+    [Symbol.asyncDispose]: () => screen[Symbol.asyncDispose](),
+    stream,
+    editor,
+    words: await connected.promise,
+    live: () => mocks.voice.preview?.committed ?? null,
+    /** Stops the recording, whose last words are heard as `transcript`. */
+    stop: async (transcript: string, whileFinishing?: () => void) => {
+      const stopped = mocks.voice.stop();
+      await vi.waitFor(() => expect(mocks.voice.state.phase).toBe("transcribing"));
+      await act(() => whileFinishing?.());
+      finish.resolve(transcript);
+      await act(() => stopped);
+      expect(mocks.voice.state.phase).toBe("idle");
+    },
+  };
+}
+
+it("gives an editor the words heard so far and puts the next ones where its caret goes", async () => {
+  await using dictation = await dictateInto("Meet  at eight.", 5);
+  const { editor, stream, words, live } = dictation;
+  expect(stream.moves).toEqual(["Meet "]);
+  // The sentence goes on after these words, so their end mark is not even shown.
+  await act(() => stream.hear("on Tuesday."));
+  expect(editor.begin).toHaveBeenCalledTimes(1);
+  expect(live()).toBe("on Tuesday");
+
+  // A key that changes nothing: what was said meanwhile joins the words given back.
+  let held: ReturnType<DictatedWords["hold"]> = null;
+  await act(() => {
+    held = words.hold();
+  });
+  expect(held).toEqual({ passage: 0, text: "on Tuesday", locale: "en" });
+  expect(live()).toBeNull();
+  await act(() => stream.hear("on Tuesday evening."));
+  expect(live()).toBeNull();
+  await act(() => words.release(false));
+  expect(live()).toBe("on Tuesday evening");
+  expect(stream.moves).toHaveLength(1);
+
+  // The editor made them text and its caret went to the start.
+  await act(() => {
+    held = words.hold();
+    mocks.draft = "Meet on Tuesday evening at eight.";
+    mocks.selection = { start: 0, end: 0 };
+    words.release(true);
+  });
+  expect(stream.moves).toEqual(["Meet ", ""]);
+  expect(live()).toBeNull();
+  await act(() => stream.finishPassage("On Tuesday evening."));
+  expect(editor.settle.mock.lastCall).toEqual([0, "On Tuesday evening."]);
+
+  await act(() => stream.hear("Hello."));
+  await dictation.stop("Hello.");
+  expect(editor.flush).toHaveBeenCalledExactlyOnceWith(true);
+  expect(mocks.committed).toHaveBeenCalledExactlyOnceWith(
+    "Hello. Meet on Tuesday evening at eight.",
+    { start: 7, end: 7 },
+  );
+});
+
+it("finishes the words an editor took after the recording ended in place", async () => {
+  await using dictation = await dictateInto("", 0);
+  const { editor, stream, words } = dictation;
+  await act(() => stream.hear("Hello wor"));
+  const submit = vi.fn();
+  await dictation.stop("Hello world.", () => {
+    expect(words.hold()).toMatchObject({ passage: 0, text: "Hello wor" });
+    // The caret went elsewhere, but nothing more is said there.
+    words.release(true);
+    mocks.voice.submitAfterDictation(submit);
+    mocks.draft = "Hello world.";
+  });
+  expect(editor.settle.mock.calls).toEqual([[0, "Hello world."]]);
+  expect(editor.flush).toHaveBeenCalledExactlyOnceWith(false);
+  expect(mocks.committed).not.toHaveBeenCalled();
+  expect(submit).toHaveBeenCalledExactlyOnceWith("Hello world.");
 });

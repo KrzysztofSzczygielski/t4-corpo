@@ -1515,6 +1515,7 @@ export function VoiceSettingsPanel() {
     "voice-input",
     "voice-microphone",
     "microphone-test",
+    "voice-microphone-ready",
     "dictation-shortcut-mode",
     "speech-silence-filtering",
     "remove-filler-words",
@@ -1863,6 +1864,20 @@ export function VoiceSettingsPanel() {
               key={selectedMicrophone}
               microphoneId={selectedMicrophone}
               onMicrophoneAccess={() => void refreshMicrophones()}
+            />
+            <SettingsRow
+              {...setting("voice-microphone-ready")}
+              title={gt`Keep the microphone ready`}
+              description={gt`Dictation then hears your first word. While you use a chat window, the microphone stays open but muted, and your system shows it as in use.`}
+              control={
+                <Switch
+                  aria-label={gt`Keep the microphone ready`}
+                  checked={settings.voiceMicrophoneReady}
+                  onCheckedChange={(voiceMicrophoneReady) =>
+                    void updateClientSettings({ voiceMicrophoneReady })
+                  }
+                />
+              }
             />
             <SettingsRow
               {...setting("dictation-shortcut-mode")}

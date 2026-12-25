@@ -132,6 +132,7 @@ import {
   makeComposerMentionDragHandlers,
 } from "./composerMentionDrag";
 import { serializeComposerImages } from "./composerImagePersistence";
+import { ComposerDictation } from "./composerDictation";
 import {
   isInsideCollapsedComposerControls,
   isInsideRestingComposerControlScope,
@@ -166,6 +167,7 @@ import { ComposerBanner } from "./ComposerBanner";
 import { ReadAloudBar } from "./ReadAloudBar";
 import { useWarmReadAloud } from "../../speech/readAloudAhead";
 import { useWarmDictation } from "../../speech/useWarmDictation";
+import { useReadyMicrophone } from "../../speech/readyMicrophone";
 import { composerMainSurfaceClassName } from "./ComposerSurface";
 import { CollapsedComposerPromptPreview } from "./CollapsedComposerPromptPreview";
 import { ComposerBannerStack, type ComposerBannerStackItem } from "./ComposerBannerStack";
@@ -2341,7 +2343,9 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
     selectedProviderStatus.models.some(
       (model) => model.slug === selectedModel && model.supportsAudioInput === true,
     );
+  const [dictation] = useState(() => new ComposerDictation());
   const speechInput = useEnvironmentSpeechInput({
+    words: dictation,
     acceptsAudio,
     attachAudio: async (wav) => {
       const { staged } = await stageComposerAttachments([recordingFile(wav)]);
@@ -2393,6 +2397,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
   });
   const { blocksSubmission: voiceInputActive, submitAfterDictation } = speechInput;
   useWarmDictation(speechInput.available, speechInput.prewarm);
+  useReadyMicrophone(speechInput.available);
   useWarmReadAloud(settings.readAloud);
   // Another question in the same card may still be recording or transcribing while on the last question.
   const otherQuestionVoiceActive =
@@ -5175,6 +5180,7 @@ export const ChatComposer = memo(function ChatComposer(props: ChatComposerProps)
                       dictationLevelFloats && "caret-transparent",
                     )}
                     caretSlot={dictationLevelFloats ? liveTranscriptSlot : null}
+                    dictation={dictationLevelFloats ? dictation : null}
                     onChange={onPromptChangeStable}
                     onCommandKeyDown={onComposerCommandKeyStable}
                     onPageScrollKeyDown={onPageScrollKeyDown}

@@ -38,6 +38,7 @@ The **Model** line downloads the selected model. To pick another, open **Advance
 ## Dictate and shortcuts
 
 - You can keep typing, paste text, or mention files in the chat composer while you dictate. Cancelling dictation keeps your edits.
+- To correct something without stopping, click where you want the next words, or delete a word there, and keep talking. With **Streaming transcription** on, what you say next lands at the cursor, and what you already said stays where it is.
 - Press the microphone button or `mod+shift+d` to start (`Esc` discards; max recording length: **5 minutes**). While you record, the microphone becomes **Stop**: press it or the shortcut again to put the transcript in your draft without sending.
 - Configure tap vs. hold behavior in **Settings → Voice → Advanced → Dictation shortcut** (**Auto**, **Hold**, or **Toggle**), or remap the chord in [Keybindings](./keybindings.md).
 - Pressing **Send** (or Save/Comment/Submit) while recording finishes transcription and submits automatically.
@@ -52,5 +53,6 @@ The **Model** line downloads the selected model. To pick another, open **Advance
 ## Microphones and testing
 
 - **Microphone priority**: Rank built-in, wired, Bluetooth, and CarPlay (iOS) devices—T3 Code uses the first connected device in the list. On web and desktop the list is in **Settings → Voice → Advanced → Microphone**; on mobile it is in **Settings → Voice**.
+- **Keep the microphone ready** (web and desktop, off by default): Some microphones, such as one shared over a remote desktop, take about a second to start. T3 Code shows that it is recording only once it hears the microphone, so wait for that before you speak. To start speaking right away, turn this on in **Settings → Voice → Advanced → Microphone**. The microphone then stays open but muted while you use a chat window, and your system shows it as in use. It closes 15 seconds after you switch to another app.
 - **Test**: Use **Test microphone** (local 10-second loopback, no transcription) to verify input, and **Test model** to preview raw transcription without cleanup.
 - Browser recording requires **HTTPS** or `localhost`—for plain-HTTP remote servers, use the desktop app.

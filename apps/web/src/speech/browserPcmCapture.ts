@@ -7,8 +7,8 @@ import {
   type VoiceTranscriptionOptions,
 } from "@t3tools/client-runtime/voice-input";
 import * as Schema from "effect/Schema";
-import { requestMicrophone } from "./requestMicrophone";
-import workletUrl from "./pcmWorklet.ts?worker&url";
+import { abortable, openMicrophone, type OpenMicrophone } from "./openMicrophone";
+import { takeReadyMicrophone } from "./readyMicrophone";
 import { msg } from "gt-react";
 import {
   messageFromError,
@@ -35,11 +35,9 @@ export function createBrowserPcmCapture(
     recording: Promise<void>,
   ) => Promise<PreparedBrowserTranscription>,
 ) {
-  let stream: MediaStream | undefined;
+  let microphone: OpenMicrophone | undefined;
   let recordingUri: string | null = null;
   let chunks: Float32Array<ArrayBuffer>[] = [];
-  let audioContext: AudioContext | undefined;
-  let worklet: AudioWorkletNode | undefined;
   let signal: AbortSignal | undefined;
   let stopAcceptingAudio: (() => void) | undefined;
   let feed: ((pcm: Float32Array) => void) | undefined;
@@ -49,13 +47,8 @@ export function createBrowserPcmCapture(
     | undefined;
 
   const cleanupCapture = () => {
-    worklet?.disconnect();
-    worklet?.port.close();
-    worklet = undefined;
-    stream?.getTracks().forEach((track) => track.stop());
-    stream = undefined;
-    void audioContext?.close();
-    audioContext = undefined;
+    microphone?.close();
+    microphone = undefined;
     stopped?.resolve();
     stopped = undefined;
     chunks = [];
@@ -78,40 +71,22 @@ export function createBrowserPcmCapture(
       if (recordingUri) URL.revokeObjectURL(recordingUri);
       recordingUri = null;
       chunks = [];
-      const microphoneId = await input.getMicrophoneId();
-      captureSignal.throwIfAborted();
-      const captured = await new Promise<MediaStream>((resolve, reject) => {
-        const onAbort = () => reject(captureSignal.reason);
-        const permission = requestMicrophone(microphoneId, captureSignal);
-        captureSignal.addEventListener("abort", onAbort, { once: true });
-        void permission.then(
-          (media) => {
-            captureSignal.removeEventListener("abort", onAbort);
-            if (captureSignal.aborted) media.getTracks().forEach((track) => track.stop());
-            else resolve(media);
-          },
-          (error: unknown) => {
-            captureSignal.removeEventListener("abort", onAbort);
-            reject(error);
-          },
-        );
-      });
-      if (captureSignal.aborted) {
-        captured.getTracks().forEach((track) => track.stop());
-        captureSignal.throwIfAborted();
-      }
-      stream = captured;
+      // Hears from here on, so nothing said while the rest is made ready is lost.
+      microphone = takeReadyMicrophone() ?? undefined;
       try {
-        const context = new AudioContext();
-        audioContext = context;
-        await context.audioWorklet.addModule(workletUrl);
+        const microphoneId = await input.getMicrophoneId();
         captureSignal.throwIfAborted();
-        const node = new AudioWorkletNode(context, "t3-pcm-capture", { channelCount: 1 });
-        worklet = node;
+        if (microphone?.microphoneId !== microphoneId) {
+          microphone?.close();
+          microphone = undefined;
+          microphone = await openMicrophone(microphoneId, captureSignal);
+          captureSignal.throwIfAborted();
+        }
+        const { node, stream, live } = microphone;
         node.port.onmessage = ({
           data,
-        }: MessageEvent<Float32Array<ArrayBuffer> | number | "stopped">) => {
-          if (captureSignal.aborted) return;
+        }: MessageEvent<Float32Array<ArrayBuffer> | number | "live" | "stopped">) => {
+          if (captureSignal.aborted || data === "live") return;
           if (data === "stopped") {
             stopped?.resolve();
             return;
@@ -128,7 +103,7 @@ export function createBrowserPcmCapture(
           stopped?.reject(error);
           input.onError({ ...messageFromError(error), code: "microphone-failed" });
         };
-        for (const track of captured.getTracks())
+        for (const track of stream.getTracks())
           track.addEventListener(
             "ended",
             () =>
@@ -138,13 +113,11 @@ export function createBrowserPcmCapture(
               }),
             {
               once: true,
+              signal: captureSignal,
             },
           );
-        context.createMediaStreamSource(captured).connect(node);
-        // The processor emits silence, keeping the graph active without microphone playback.
-        node.connect(context.destination);
-        await context.resume();
-        captureSignal.throwIfAborted();
+        // A recording shown as running before the microphone gives sound would lose the first words.
+        await abortable(live, captureSignal);
       } catch (error) {
         cleanupCapture();
         throw error;
@@ -152,12 +125,12 @@ export function createBrowserPcmCapture(
     },
     record: () => {
       // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
-      worklet?.port.postMessage("start");
+      microphone?.node.port.postMessage("start");
       recordingStarted?.();
       recordingStarted = undefined;
     },
     stop: async () => {
-      if (!worklet) return;
+      if (!microphone) return;
       if (signal?.aborted) {
         cleanupCapture();
         return;
@@ -170,7 +143,7 @@ export function createBrowserPcmCapture(
         5_000,
       );
       // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
-      worklet.port.postMessage("stop");
+      microphone.node.port.postMessage("stop");
       try {
         await pending;
         if (!feed && chunks.length) {

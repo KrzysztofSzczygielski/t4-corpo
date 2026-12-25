@@ -69,7 +69,7 @@ it("decodes on half the cores instead of the library's thread per core", async (
     });
     await model.begin({ timestamps: "none" }, false);
     await model.feed(new Float32Array(512));
-    expect(await model.finish()).toBe(threads);
+    expect(await model.finish()).toEqual({ text: threads });
   } finally {
     await model.dispose();
   }
@@ -112,18 +112,18 @@ it("returns streaming previews and final text from an isolated process", async (
       revision: 1,
       text: { committed: "hello ", tentative: "world" },
     });
-    expect(await model.finish()).toBe("hello world");
+    expect(await model.finish()).toEqual({ text: "hello world" });
     await model.begin({ timestamps: "none", language: "fr" }, false);
     await model.reset();
     await model.begin({ timestamps: "none", language: "fr" }, false);
     await model.feed(new Float32Array(512));
-    expect(await model.finish()).toBe("fr");
+    expect(await model.finish()).toEqual({ text: "fr" });
     await model.begin(
       { timestamps: "none", language: "fr", vocabulary: ["T4 Corpo", "GitHub"] },
       false,
     );
     await model.feed(new Float32Array(512).fill(0.25));
-    expect(await model.finish()).toBe("T4 Corpo / GitHub");
+    expect(await model.finish()).toEqual({ text: "T4 Corpo / GitHub" });
   } finally {
     await model.dispose();
   }
@@ -207,11 +207,11 @@ it("filters silence and preserves partial speech through the production worker a
       for (const cancel of [true, false]) {
         await model.begin({ timestamps: "none" }, true, "vad.gguf");
         await model.feed(new Float32Array(600));
-        expect(await model.finish()).toBe("");
+        expect(await model.finish()).toEqual({ text: "" });
         await model.begin({ timestamps: "none" }, true, "vad.gguf");
         await model.feed(new Float32Array(511).fill(0.8));
         if (cancel) await model.reset();
-        else expect(await model.finish()).toBe("511:0.80:0.80");
+        else expect(await model.finish()).toEqual({ text: "511:0.80:0.80" });
       }
     } finally {
       await model.dispose();
@@ -233,7 +233,7 @@ it("decodes complete stable chunks before Stop and returns the ordered final tai
     const update = await model.feed(new Float32Array(16000).fill(0.3));
     expect(update.text).toEqual({ committed: "32000:0.10:0.20", tentative: "" });
     await model.feed(new Float32Array([0.4, 0.5]));
-    expect(await model.finish()).toBe("32000:0.10:0.20 16002:0.30:0.50");
+    expect(await model.finish()).toEqual({ text: "32000:0.10:0.20 16002:0.30:0.50" });
   } finally {
     await model.dispose();
   }
@@ -261,5 +261,145 @@ it("uses bounded offline chunks for a native streaming model without opening a s
     ).toEqual({ text: "32000 16002" });
   } finally {
     await model.dispose();
+  }
+});
+
+// Words are stretches of one loudness, which Silero's stand-in hears from 0.5 up.
+const hearingAgainFixture = (failVad = false) =>
+  `data:text/javascript,${encodeURIComponent(`
+    const WORDS = { 0.6: "Wyślij", 0.7: "raport", 0.8: "domku", 0.9: "Tomasza" };
+    let open = 0;
+    const read = pcm => {
+      const words = [];
+      let last = 0;
+      pcm.forEach((sample, at) => {
+        const value = Math.round(sample * 10) / 10;
+        if (value !== last && WORDS[value]) words.push({ text: WORDS[value], t0Ms: at / 16 + 250 });
+        last = value;
+      });
+      return words;
+    };
+    const text = pcm => read(pcm).map(word => word.text).join(" ");
+    export const TranscribeModel = { load: async path => path === "vad.gguf" ? {
+      vadInfo: { sampleRate: 16000, frameSamples: 512 }, dispose() {},
+      createVadSession: () => {
+        let pending = []; let at = 0;
+        const score = final => {
+          const firstFrame = at;
+          const probs = [];
+          while (pending.length >= 512 || final && pending.length) {
+            probs.push(pending[0] > 0.5 ? 0.9 : 0);
+            pending.splice(0, 512); at++;
+          }
+          return { firstFrame, probs };
+        };
+        return { dispose() {}, streamReset: async () => { pending = []; at = 0; },
+          streamFeed: async pcm => {
+            if (${failVad} && pcm[0] > 0.8) throw new Error("VAD fixture failed");
+            pending.push(...pcm); return score(false);
+          },
+          streamFlush: async () => score(true) };
+      },
+    } : {
+      backend: "CPU", supports: () => false,
+      capabilities: { supportsStreaming: true, maxAudioMs: 0, maxTimestampKind: "token" },
+      createSession: () => ({ dispose() {},
+        run: async (pcm, options) => {
+          if (open) throw new Error("A stream holds the model");
+          if (options.timestamps !== "word") throw new Error("No word times");
+          return { text: text(pcm) + ".", words: read(pcm) };
+        },
+        stream: async () => {
+          let all = [];
+          open++;
+          return { feed: async pcm => { all.push(...pcm); return { committedChanged: true }; },
+            finalize: async () => {}, reset() { open--; },
+            get text() { return { committed: "", tentative: text(all) + "?", full: text(all) }; } };
+        } }),
+    } };
+  `)}`;
+const said = (loudness: number) => new Float32Array(9_600).fill(loudness);
+const pause = () => new Float32Array(16_000);
+
+it("hears every utterance again and gives the words after a move to their place", async () => {
+  const model = await loadNativeSpeechModel(
+    "asr.gguf",
+    new AbortController().signal,
+    hearingAgainFixture(),
+    "cpu",
+    "vad.gguf",
+  );
+  try {
+    expect(await model.begin({ timestamps: "none" }, true, "vad.gguf")).toBe(true);
+    expect((await model.feed(said(0.6))).text).toEqual({ committed: "", tentative: "Wyślij?" });
+    // The pause ends the utterance, whose second hearing replaces the live text.
+    expect((await model.feed(pause())).text).toEqual({ committed: "Wyślij", tentative: "" });
+    expect((await model.feed(pause())).text).toBeNull();
+    expect((await model.feed(said(0.7))).text).toEqual({
+      committed: "Wyślij ",
+      tentative: "raport?",
+    });
+    await model.feed(said(0.8));
+    expect((await model.feed(pause())).text?.committed).toBe("Wyślij raport domku");
+
+    const moved = await model.feed(pause(), ["Wyślij raport "]);
+    expect(moved.passages).toEqual([{ text: "Wyślij raport domku" }]);
+    expect(moved.text).toEqual({ committed: "", tentative: "" });
+    await model.feed(said(0.9));
+    expect((await model.feed(pause())).text).toEqual({
+      committed: "Tomasza",
+      tentative: "",
+      startsWithName: true,
+    });
+    expect(await model.finish(["", ""])).toEqual({
+      text: "",
+      passages: [{ text: "Tomasza", startsWithName: true }, { text: "" }],
+    });
+  } finally {
+    await model.dispose();
+  }
+});
+
+it("goes on hearing speech when Silero fails in the middle of it", async () => {
+  const model = await loadNativeSpeechModel(
+    "asr.gguf",
+    new AbortController().signal,
+    hearingAgainFixture(true),
+    "cpu",
+    "vad.gguf",
+  );
+  try {
+    await model.begin({ timestamps: "none" }, true, "vad.gguf");
+    await model.feed(said(0.6));
+    await model.feed(said(0.9));
+    await model.feed(pause());
+    expect(await model.finish()).toEqual({ text: "Wyślij Tomasza" });
+    // The next recording filters silence again.
+    expect(await model.begin({ timestamps: "none" }, true, "vad.gguf")).toBe(true);
+    await model.feed(pause());
+    expect(await model.finish()).toEqual({ text: "" });
+  } finally {
+    await model.dispose();
+  }
+});
+
+it("separates places for a model that cannot hear an utterance again", async () => {
+  for (const streaming of [true, false]) {
+    const model = await loadNativeSpeechModel(
+      "asr.gguf",
+      new AbortController().signal,
+      vadFixture({ streaming }),
+      "cpu",
+    );
+    try {
+      expect(await model.begin({ timestamps: "none" }, false)).toBe(false);
+      await model.feed(new Float32Array(1_024).fill(0.2));
+      const moved = await model.feed(new Float32Array(1_536).fill(0.3), ["Wyślij "]);
+      expect(moved.passages).toEqual([{ text: "1024:0.20:0.20" }]);
+      expect(moved.revision).toBe(2);
+      expect(await model.finish()).toEqual({ text: "1536:0.30:0.30" });
+    } finally {
+      await model.dispose();
+    }
   }
 });

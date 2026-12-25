@@ -32,6 +32,7 @@ import {
   type AssistantCitation,
   type EnvironmentId,
   type MessageId,
+  type OrchestrationV2Run,
   type OrchestrationV2TurnItem,
   type RunAttemptId,
   type RunId,
@@ -175,6 +176,7 @@ import {
 } from "./timelineViewport";
 import { useThreadFindPositionReader } from "./useThreadFindPositionReader";
 import { ThreadActivityAnnouncer } from "./ThreadActivityAnnouncer";
+import { useAutomaticReading } from "./useAutomaticReading";
 import { useStableHandoffRuns, useIncrementalTimelineRows, useStableRows } from "./useTimelineRows";
 import { useClientSettings } from "../../hooks/useSettings";
 import { useAtomValue } from "@effect/atom-react";
@@ -362,7 +364,7 @@ interface MessagesTimelineProps {
   timestampFormat: TimestampFormat;
   workspaceRoot: string | undefined;
   skills?: ReadonlyArray<ProviderMentionSkill>;
-  runs: ReadonlyArray<HandoffTimelineRun>;
+  runs: ReadonlyArray<HandoffTimelineRun & Pick<OrchestrationV2Run, "status">>;
   anchorMessageId: MessageId | null;
   onAnchorReady: (messageId: MessageId, anchorIndex: number) => void;
   onAnchorSizeChanged: (messageId: MessageId, size: number) => void;
@@ -395,10 +397,7 @@ export interface TimelineTurnNavigation {
 export function MessagesTimeline(props: MessagesTimelineProps) {
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- Speech follows the displayed thread rather than the lifetime of virtualized message rows.
   useEffect(
-    () => () => {
-      if (readAloudController.getSnapshot().id?.startsWith(`${props.routeThreadKey}:`))
-        readAloudController.stop();
-    },
+    () => () => readAloudController.leave((id) => id.startsWith(`${props.routeThreadKey}:`)),
     [props.routeThreadKey],
   );
   const find = useContext(ThreadFindTimelineContext);
@@ -861,6 +860,12 @@ const ConversationTimeline = memo(function ConversationTimeline({
             ).then(() => toastReadAloudError(id, gt`Could not read aloud`));
           },
         };
+  useAutomaticReading({
+    key: routeThreadKey,
+    behind: detailBehindShell,
+    runs: runsProp,
+    entries: timelineEntries,
+  });
   const matchedApprovalRequestIds = new Set<string>();
   for (const row of pendingApprovalRequestIds.size > 0 ? rows : []) {
     const entries =

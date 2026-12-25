@@ -7,8 +7,16 @@ import {
   decodeSpeechPcmRequest,
   encodeSpeechPcm16,
   encodeSpeechPcmRequest,
+  isSentenceOpen,
   resolveSpeechVocabulary,
 } from "./speech.ts";
+
+it("finds a sentence that words can go on with", () => {
+  expect(isSentenceOpen("Wyślij raport do ")).toBe(true);
+  expect(isSentenceOpen("Wyślij, ")).toBe(true);
+  for (const closed of ["", "  ", "- ", "Gotowe. ", "Gotowe?", '„Gotowe!" ', "Chwila… "])
+    expect(isSentenceOpen(closed)).toBe(false);
+});
 
 describe("speech PCM request framing", () => {
   it("round-trips options and unaligned PCM without changing audio bytes", () => {

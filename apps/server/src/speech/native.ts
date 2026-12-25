@@ -4,10 +4,13 @@ import * as NodeOS from "node:os";
 import * as NodeSea from "node:sea";
 import type { SpeechStreamText } from "@t3tools/contracts";
 import { createSpeechAudio } from "./audio.ts";
+import { createSpeechTranscript, createSpeechUtterances } from "./utterances.ts";
 
 // Inline the small child entry so the packaged CLI does not need a separate worker artifact.
 const entry = `
 const createSpeechAudio = ${createSpeechAudio.toString()};
+const createSpeechUtterances = ${createSpeechUtterances.toString()};
+const createSpeechTranscript = ${createSpeechTranscript.toString()};
 let speech;
 let model;
 let threads;
@@ -17,6 +20,7 @@ let session;
 let offlineSession;
 let stream;
 let audio;
+let recording;
 let options;
 let nativeStreaming;
 let liveWindow;
@@ -25,6 +29,13 @@ let scored;
 let revision;
 let texts;
 let heardAudio;
+// Set while every finished utterance is heard once more, in the context of the one before it.
+let utterances;
+let transcript;
+let samples;
+let shown;
+let places = [];
+let passages = [];
 const warnVad = () => console.warn("Silero silence filtering unavailable; preserving raw recording and using bounded ASR chunks.");
 const resetAsr = () => {
   if (stream) stream.reset();
@@ -56,11 +67,13 @@ const loadVad = async (vadPath) => {
 };
 const begin = async (message, live) => {
   resetAsr();
+  recording = message;
   options = message.options;
   nativeStreaming = live && model.capabilities.supportsStreaming;
   texts = [];
-  scored = revision = 0;
+  scored = samples = 0;
   heardAudio = false;
+  audio = utterances = transcript = undefined;
   useVad = Boolean(message.vadPath) && (message.filterSilence ||
     (!nativeStreaming && !model.supports("long_form")));
   if (useVad) {
@@ -73,8 +86,32 @@ const begin = async (message, live) => {
       warnVad();
     }
   }
+  if (nativeStreaming && useVad && message.filterSilence &&
+      ["word", "token"].includes(model.capabilities.maxTimestampKind)) {
+    const leadMs = 300;
+    utterances = createSpeechUtterances({ frameSamples: 512, leadMs });
+    // Live text ignores the vocabulary, so words from it are worth hearing even a long one again.
+    const longestMs = options.vocabulary ? 20000 : 8000;
+    transcript = createSpeechTranscript(hearWords, { leadMs, longestMs });
+    shown = JSON.stringify({ committed: "", tentative: "" });
+    return;
+  }
   audio = newAudio(useVad && message.filterSilence);
   await openAsr();
+};
+const isTooLong = (error) => error?.constructor?.name === "OutputTruncated" ||
+  error?.constructor?.name === "InputTooLong";
+const hearWords = async (pcm) => {
+  try {
+    offlineSession ??= model.createSession(threads);
+    return (await offlineSession.run(pcm, { ...options, timestamps: "word" })).words;
+  } catch (error) {
+    offlineSession?.dispose();
+    offlineSession = undefined;
+    // The live text stands for what could not be heard again.
+    if (!isTooLong(error)) throw error;
+    return [];
+  }
 };
 const transcribe = async (pcm) => {
   try {
@@ -86,8 +123,7 @@ const transcribe = async (pcm) => {
     // A session that failed a run is not trusted with the next one.
     offlineSession?.dispose();
     offlineSession = undefined;
-    if ((error?.constructor?.name !== "OutputTruncated" &&
-         error?.constructor?.name !== "InputTooLong") || pcm.length <= 4000) throw error;
+    if (!isTooLong(error) || pcm.length <= 4000) throw error;
     const middle = Math.floor(pcm.length / 2);
     await transcribe(pcm.subarray(0, middle));
     await transcribe(pcm.subarray(middle));
@@ -111,7 +147,57 @@ const decode = async (final) => {
   }
   return preview;
 };
+const follow = async (events) => {
+  for (const [index, event] of events.entries()) {
+    if (event.kind === "live") {
+      // The end of a short utterance is about to be heard with the rest of it.
+      const next = events[index + 1];
+      if (next?.kind === "utterance" && !transcript.isLong(next.pcm)) continue;
+      if (!stream) await openAsr();
+      await stream.feed(event.pcm);
+    } else if (event.kind === "utterance") {
+      if (stream && transcript.isLong(event.pcm)) await stream.finalize();
+      const live = stream ? stream.text.full : "";
+      // A model runs one thing at a time, and an open stream counts.
+      stream?.reset();
+      stream = undefined;
+      await transcript.add(event.pcm, live, event.cut);
+    } else passages.push(transcript.next(places.shift()));
+  }
+};
+const listen = async (pcm, final) => {
+  samples += pcm.length;
+  const count = (final ? Math.ceil(samples / 512) : Math.floor(samples / 512)) - scored;
+  let probabilities;
+  if (useVad) {
+    try {
+      probabilities = pcm.length ? (await vad.streamFeed(pcm)).probs : [];
+      if (final) probabilities = [...probabilities, ...(await vad.streamFlush()).probs];
+      if (probabilities.length !== count) throw new Error("Incomplete Silero frames.");
+    } catch {
+      useVad = false;
+      warnVad();
+    }
+  }
+  scored += count;
+  // Without Silero everything from here on counts as speech.
+  await follow(utterances.add(pcm, useVad ? probabilities : new Array(count).fill(1)));
+  if (final) await follow(utterances.flush());
+  const { text, startsWithName } = transcript.passage();
+  const live = stream?.text ?? { committed: "", tentative: "" };
+  const spaced = text && (live.committed || live.tentative) ? text + " " : text;
+  const preview = {
+    committed: spaced + live.committed.trimStart(),
+    tentative: live.committed ? live.tentative : live.tentative.trimStart(),
+    ...(startsWithName === undefined ? {} : { startsWithName }),
+  };
+  const showing = JSON.stringify(preview);
+  if (showing === shown) return null;
+  shown = showing;
+  return preview;
+};
 const feed = async (pcm, final = false) => {
+  if (utterances) return await listen(pcm ?? new Float32Array(0), final);
   if (pcm) audio.append(pcm);
   try {
     if (useVad) {
@@ -148,6 +234,28 @@ const feed = async (pcm, final = false) => {
   }
   return await decode(final);
 };
+const end = async () => {
+  await feed(undefined, true);
+  if (utterances) return transcript.next();
+  if (nativeStreaming && heardAudio) await stream.finalize();
+  return { text: nativeStreaming ? (heardAudio ? stream.text.full : "") : texts.join(" ").trim() };
+};
+const move = async (before) => {
+  if (utterances) {
+    places.push(before);
+    utterances.move();
+  } else {
+    passages.push(await end());
+    await begin(recording, true);
+  }
+};
+const takePassages = () => (passages.length ? { passages: passages.splice(0) } : {});
+const close = () => {
+  resetAsr();
+  audio = utterances = transcript = recording = undefined;
+  places = [];
+  passages = [];
+};
 process.on("message", async (message) => {
   try {
     if (message.kind === "load") {
@@ -179,22 +287,24 @@ process.on("message", async (message) => {
         supportsTranslation: model.capabilities.supportsTranslate,
         supportsVocabulary: model.supports("vocabulary") });
     } else if (message.kind === "begin") {
+      close();
+      revision = 0;
       await begin(message, true);
-      process.send({ type: "t3-speech-reply", ok: true });
+      process.send({ type: "t3-speech-reply", ok: true, hearsAgain: Boolean(utterances) });
     } else if (message.kind === "feed") {
+      for (const before of message.moves) await move(before);
       const preview = await feed(message.pcm);
-      process.send({ type: "t3-speech-reply", ok: true, revision: ++revision, preview });
+      process.send({ type: "t3-speech-reply", ok: true, revision: ++revision, preview,
+        ...takePassages() });
     } else if (message.kind === "finish") {
-      await feed(undefined, true);
-      if (nativeStreaming && heardAudio) await stream.finalize();
-      const text = nativeStreaming ? (heardAudio ? stream.text.full : "") : texts.join(" ").trim();
-      resetAsr();
-      audio = undefined;
-      process.send({ type: "t3-speech-reply", ok: true, text });
+      for (const before of message.moves) await move(before);
+      const last = await end();
+      const reply = { type: "t3-speech-reply", ok: true, ...last, ...takePassages() };
+      close();
+      process.send(reply);
     } else if (message.kind === "reset") {
-      resetAsr();
+      close();
       if (vad) await vad.streamReset();
-      audio = undefined;
       process.send({ type: "t3-speech-reply", ok: true });
     } else if (message.kind === "transcribe") {
       let text;
@@ -204,8 +314,7 @@ process.on("message", async (message) => {
         text = texts.join(" ").trim();
       } finally {
         // The offline session lives for this batch only; a loaded model can idle for minutes.
-        resetAsr();
-        audio = undefined;
+        close();
       }
       process.send({ type: "t3-speech-reply", ok: true, text });
     }
@@ -230,7 +339,17 @@ type Reply = {
   readonly backend?: string;
   readonly languages?: unknown;
   readonly revision?: number;
-  readonly preview?: SpeechStreamText | null;
+  readonly preview?: (SpeechStreamText & Pick<SpeechPassage, "startsWithName">) | null;
+  readonly startsWithName?: boolean;
+  readonly passages?: readonly SpeechPassage[];
+  readonly hearsAgain?: boolean;
+};
+
+/** The words said for one place in a text. */
+export type SpeechPassage = {
+  readonly text: string;
+  /** The first word keeps its capital inside a sentence. Absent when that is not known. */
+  readonly startsWithName?: boolean;
 };
 
 // transcribe-cpp has an import-only export. Load its disk entry with require so
@@ -466,19 +585,31 @@ async function loadNativeSpeechModelOnce(
     supportsLongForm: loaded.supportsLongForm === true,
     supportsTranslation: loaded.supportsTranslation === true,
     supportsVocabulary: loaded.supportsVocabulary === true,
+    /** True when every utterance is heard once more, with the vocabulary, after it ends. */
     begin: async (options: NativeSpeechOptions, filterSilence: boolean, vadPath?: string) => {
-      await send({ kind: "begin", options, filterSilence, vadPath });
+      const reply = await send({ kind: "begin", options, filterSilence, vadPath });
+      return reply.hearsAgain === true;
     },
-    feed: async (pcm: Float32Array) => {
-      const reply = await send({ kind: "feed", pcm });
+    /** `moves` came before `pcm`: the text in front of each new place, in order. */
+    feed: async (pcm: Float32Array, moves: readonly string[] = []) => {
+      const reply = await send({ kind: "feed", pcm, moves });
       if (typeof reply.revision !== "number" || reply.preview === undefined)
         throw new Error("Invalid speech stream response.");
-      return { revision: reply.revision, text: reply.preview };
+      return {
+        revision: reply.revision,
+        text: reply.preview,
+        ...(reply.passages ? { passages: reply.passages } : {}),
+      };
     },
-    finish: async () => {
-      const reply = await send({ kind: "finish" });
-      if (typeof reply.text !== "string") throw new Error("Invalid speech stream response.");
-      return reply.text;
+    /** What was said for the last place, after the passages not yet reported. */
+    finish: async (moves: readonly string[] = []) => {
+      const { text, startsWithName, passages } = await send({ kind: "finish", moves });
+      if (typeof text !== "string") throw new Error("Invalid speech stream response.");
+      return {
+        text,
+        ...(startsWithName === undefined ? {} : { startsWithName }),
+        ...(passages ? { passages } : {}),
+      };
     },
     reset: async () => {
       const inFlight = pending?.promise;
@@ -490,7 +621,7 @@ async function loadNativeSpeechModelOnce(
             new Promise<never>((_, reject) => {
               timeout = setTimeout(
                 () => reject(new Error("Speech stream reset timed out.")),
-                1_000,
+                2_000,
               );
             }),
           ]);

@@ -1,4 +1,7 @@
 import { expect, it, vi } from "vite-plus/test";
+
+import { fakeMicrophone } from "../../test/fakeMicrophone";
+import { fakeTimers } from "../../test/render";
 import { createBrowserPcmCapture } from "./browserPcmCapture";
 import { requestMicrophone } from "./requestMicrophone";
 
@@ -49,4 +52,53 @@ it("falls back to the system default when the saved microphone is gone, and repo
   microphone.mockRejectedValueOnce(denied);
   await expect(requestMicrophone("blue-yeti")).rejects.toBe(denied);
   expect(microphone).toHaveBeenCalledTimes(3);
+});
+
+const recording = async (abort: AbortController) => {
+  const capture = createBrowserPcmCapture(
+    { getMicrophoneId: () => "", onLevel() {}, onError() {} },
+    async () => ({ locale: "en", transcribe: async () => "" }),
+  );
+  await capture.transcriber.prepare({ signal: abort.signal });
+  return capture;
+};
+
+it("does not begin a recording before the microphone gives sound", async () => {
+  using microphone = fakeMicrophone({ silent: true });
+  const abort = new AbortController();
+  const capture = await recording(abort);
+  const ready = vi.fn();
+  const preparing = capture.recorder.prepareToRecordAsync().then(ready);
+  await vi.waitFor(() => expect(microphone.ports[0]?.received).toEqual(["listen"]));
+  expect(ready).not.toHaveBeenCalled();
+  microphone.sound();
+  await preparing;
+  capture.recorder.record();
+  expect(microphone.ports[0]?.received).toEqual(["listen", "start"]);
+  capture.cancelRecording();
+  expect(microphone.stopTrack).toHaveBeenCalledOnce();
+});
+
+it("records a microphone that stays silent, and gives up waiting for it when cancelled", async () => {
+  using microphone = fakeMicrophone({ silent: true });
+  const abort = new AbortController();
+  const silent = await recording(abort);
+  {
+    using _timers = fakeTimers();
+    const ready = vi.fn();
+    const preparing = silent.recorder.prepareToRecordAsync().then(ready);
+    // The slowest microphone took two seconds.
+    await vi.advanceTimersByTimeAsync(2_500);
+    expect(ready).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await preparing;
+  }
+  silent.cancelRecording();
+
+  const cancelled = await recording(abort);
+  const preparing = cancelled.recorder.prepareToRecordAsync();
+  await vi.waitFor(() => expect(microphone.ports).toHaveLength(2));
+  abort.abort();
+  await expect(preparing).rejects.toBe(abort.signal.reason);
+  expect(microphone.stopTrack).toHaveBeenCalledTimes(2);
 });

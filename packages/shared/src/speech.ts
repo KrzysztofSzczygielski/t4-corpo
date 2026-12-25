@@ -213,6 +213,11 @@ export function resolveSpeechVocabulary(input: {
   return { speechCustomWords, speechHints };
 }
 
+/** Whether words put after `text` go on with its last sentence instead of starting a new one. */
+export function isSentenceOpen(text: string): boolean {
+  return /[\p{L}\p{N}]/u.test(text) && !/[.!?…]["”»')\]]*\s*$/u.test(text);
+}
+
 /** Rounds Float32 samples to the 16-bit PCM a live stream sends, halving its bytes. */
 export function encodeSpeechPcm16(pcm: Float32Array): Uint8Array<ArrayBuffer> {
   const samples = new Int16Array(pcm.length);

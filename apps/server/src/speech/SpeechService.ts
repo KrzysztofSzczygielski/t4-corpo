@@ -7,9 +7,10 @@ import {
   type SpeechAudioEncoding,
   type SpeechModelUnloadTimeout,
   type SpeechTranscriptionOptions,
+  type SpeechStreamText,
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { speechPcm16ToFloat32 } from "@t3tools/shared/speech";
+import { isSentenceOpen, speechPcm16ToFloat32 } from "@t3tools/shared/speech";
 import * as Cause from "effect/Cause";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
@@ -39,9 +40,10 @@ import {
   SPEECH_MODELS,
   type SpeechModel,
 } from "./model.ts";
-import { listNativeSpeechGpuDevices, loadNativeSpeechModel } from "./native.ts";
+import { listNativeSpeechGpuDevices, loadNativeSpeechModel, type SpeechPassage } from "./native.ts";
 import { nativeSpeechLanguage } from "./nativeLanguage.ts";
 import { SILERO_VAD } from "./silero.ts";
+import { continueSentence } from "./speechPlace.ts";
 import { isSpeechPlatformSupported } from "./platform.ts";
 import * as SpeechModelStore from "./SpeechModelStore.ts";
 
@@ -144,11 +146,19 @@ const isSpeechError = Schema.is(
 type LoadedModel = Awaited<ReturnType<typeof loadNativeSpeechModel>>;
 type SpeechModels = { readonly models: ReadonlyArray<EnvironmentSpeechModel> };
 
+/** The finished words of the places that moves left, once they are heard out. */
+type FinishedPassages = { readonly passages?: ReadonlyArray<string> };
+
 export type SpeechStream = {
   readonly feed: (
     pcm: Uint8Array,
-  ) => Effect.Effect<Awaited<ReturnType<LoadedModel["feed"]>>, SpeechError>;
-  readonly finish: Effect.Effect<string, SpeechError>;
+  ) => Effect.Effect<
+    { readonly revision: number; readonly text: SpeechStreamText | null } & FinishedPassages,
+    SpeechError
+  >;
+  /** The words in the audio after this go behind the text `before`. */
+  readonly move: (before: string) => Effect.Effect<void>;
+  readonly finish: Effect.Effect<{ readonly text: string } & FinishedPassages, SpeechError>;
 };
 
 export type SpeechStreamWire = {
@@ -561,6 +571,7 @@ const make = Effect.gen(function* () {
       supportsBufferedStreaming: true,
       supportsModelLinking: true,
       supportsStreamPcm16: true,
+      supportsStreamMoves: true,
       supportsConcurrentPreparation: true,
       supportsTranslation: definition.supportsTranslation,
       languages: definition.languages,
@@ -906,9 +917,16 @@ const make = Effect.gen(function* () {
     let translateToEnglish = false;
     // Native streaming decoders ignore vocabulary, so a stream with dictionary terms decodes
     // the finished recording once more the way a batch transcription would. Hints alone
-    // (sent with nearly every recording) are not worth a second decode.
+    // (sent with nearly every recording) are not worth a second decode. Neither is a stream that
+    // hears every utterance again anyway, or one whose words went to several places.
+    let hearsAgain = false;
+    let moved = false;
     const finalPass = () =>
-      streamModel.supportsStreaming && streamModel.supportsVocabulary && customWords.length > 0;
+      streamModel.supportsStreaming &&
+      streamModel.supportsVocabulary &&
+      customWords.length > 0 &&
+      !hearsAgain &&
+      !moved;
     const finalVadPath = finalPass()
       ? yield* silenceModelPath(streamModel, options, false)
       : undefined;
@@ -930,12 +948,28 @@ const make = Effect.gen(function* () {
         ...(translateToEnglish ? { task: "translate", targetLanguage: "en" } : {}),
         ...(vocabulary ? { vocabulary } : {}),
       };
-      await streamModel.begin(nativeOptions, options.speechSilenceFiltering, vadPath);
+      hearsAgain = await streamModel.begin(nativeOptions, options.speechSilenceFiltering, vadPath);
       correct = makeSpeechTextCorrector(vocabulary ? [] : customWords, dictionary);
       started = true;
     };
-    // Audio already fed is kept only for the final pass or while a CPU restart is still possible.
-    const received: Float32Array[] = [];
+    // Audio already fed is kept only for the final pass or while a CPU restart is still possible,
+    // with the moves in front of it.
+    const received: { readonly pcm: Float32Array; readonly moves: readonly string[] }[] = [];
+    // The open sentence in front of each place whose words are not finished, the oldest first.
+    const places = [""];
+    let moves: string[] = [];
+    // A restarted model reports every passage again, so only those after the last one are new.
+    let finishedPassages: SpeechPassage[] = [];
+    let reported = 0;
+    let counted = 0;
+    const takePassages = (passages: readonly SpeechPassage[] = []) => {
+      for (const passage of passages) {
+        counted += 1;
+        if (counted <= reported) continue;
+        reported = counted;
+        finishedPassages.push(passage);
+      }
+    };
     let retriedOnCpu = false;
     const shouldRetainForRetry = () =>
       !retriedOnCpu && canRetryOnCpu(settings.speechAcceleration, streamModel);
@@ -951,11 +985,13 @@ const make = Effect.gen(function* () {
       autoCpuModel = definition.id;
       loaded = streamModel;
       await beginStream();
+      counted = 0;
       let update: Awaited<ReturnType<LoadedModel["feed"]>> | undefined;
       const replay = finalPass() ? [...received] : received.splice(0, received.length);
       for (const chunk of replay) {
         if (closed || signal.aborted) throw new Error("Speech stream is closed.");
-        update = await streamModel.feed(chunk);
+        update = await streamModel.feed(chunk.pcm, chunk.moves);
+        takePassages(update.passages);
       }
       return update;
     };
@@ -972,6 +1008,42 @@ const make = Effect.gen(function* () {
     let lastNativeRevision = 0;
     let lastRawCommitted = "";
     let lastCorrectedCommitted = "";
+    const finalLanguage = () =>
+      translateToEnglish ? "en" : language === "auto" ? undefined : language;
+    const firstWord = (text: string) => text.trim().split(/[^\p{L}\p{M}\p{N}]/u, 1)[0]!;
+    // The dictionary decides how its own words are written.
+    const dictionaryStarts = new Set(customWords.map(firstWord));
+    const fitToPlace = (text: string, place: string | undefined, startsWithName?: boolean) =>
+      place
+        ? continueSentence(
+            text,
+            dictionaryStarts.has(firstWord(text)) || startsWithName,
+            finalLanguage(),
+          )
+        : text;
+    /** The words of the oldest unfinished place, ready to go into the text there. */
+    const finalizePassage = Effect.fnUntraced(function* (passage: SpeechPassage) {
+      const place = places.shift();
+      const text = yield* finalizeTranscript(
+        correct(passage.text),
+        options,
+        finalLanguage(),
+        definition.id,
+        customWords,
+      );
+      // Another first word, once a filler is gone, is not the one that was looked at.
+      const sameStart = firstWord(text) === firstWord(passage.text);
+      return fitToPlace(text, place, sameStart ? passage.startsWithName : undefined);
+    });
+    const finalizePassages = Effect.suspend(() => {
+      const passages = finishedPassages;
+      finishedPassages = [];
+      return passages.length === 0
+        ? Effect.succeed<FinishedPassages>({})
+        : Effect.forEach(passages, finalizePassage).pipe(
+            Effect.map((texts): FinishedPassages => ({ passages: texts })),
+          );
+    });
     const run = <A>(work: () => Promise<A>) =>
       attempt(operation, async () => {
         if (busy || finished || closed || !started || signal.aborted)
@@ -991,11 +1063,13 @@ const make = Effect.gen(function* () {
               byteLength: bytes.byteLength,
               message: "Speech stream audio limit exceeded.",
             });
-          const pcm = decodeSpeechPcm(bytes, wire.audioEncoding);
-          if (finalPass() || shouldRetainForRetry()) received.push(pcm);
+          const chunk = { pcm: decodeSpeechPcm(bytes, wire.audioEncoding), moves };
+          moves = [];
+          if (finalPass() || shouldRetainForRetry()) received.push(chunk);
           let update: Awaited<ReturnType<LoadedModel["feed"]>> | undefined;
           try {
-            update = await streamModel.feed(pcm);
+            update = await streamModel.feed(chunk.pcm, chunk.moves);
+            takePassages(update.passages);
           } catch (cause) {
             update = await recoverOnCpu(cause);
             revisionBase += lastNativeRevision;
@@ -1017,30 +1091,62 @@ const make = Effect.gen(function* () {
                 ? {
                     committed: lastCorrectedCommitted,
                     tentative: correct(update.text.tentative),
+                    startsWithName: update.text.startsWithName,
                   }
                 : null,
           };
+        }).pipe(
+          Effect.flatMap(({ revision, text }) =>
+            finalizePassages.pipe(
+              Effect.map((finished) => {
+                if (!text) return { revision, text, ...finished };
+                const { committed, tentative, startsWithName } = text;
+                const [place] = places;
+                return {
+                  revision,
+                  text: {
+                    committed: fitToPlace(committed, place, startsWithName),
+                    tentative: committed.trim()
+                      ? tentative
+                      : fitToPlace(tentative, place, startsWithName),
+                  },
+                  ...finished,
+                };
+              }),
+            ),
+          ),
+        ),
+      move: (before: string) =>
+        Effect.sync(() => {
+          moved = true;
+          // The end of the sentence in front of the place, when the words there go on with one.
+          const place = isSentenceOpen(before) ? before : "";
+          places.push(place);
+          moves.push(place);
         }),
       finish: run(async () => {
-        let text: string;
+        let last: SpeechPassage;
         try {
-          text = await streamModel.finish().catch(async (cause: unknown) => {
+          const ended = await streamModel.finish(moves).catch(async (cause: unknown) => {
             await recoverOnCpu(cause);
             if (closed || signal.aborted) throw cause;
-            return streamModel.finish();
+            return streamModel.finish(moves);
           });
+          takePassages(ended.passages);
+          last = ended;
         } catch (cause) {
           started = false;
           throw cause;
         }
+        let { text } = last;
         if (text && finalPass()) {
           const recording = new Float32Array(
-            received.reduce((sum, chunk) => sum + chunk.length, 0),
+            received.reduce((sum, chunk) => sum + chunk.pcm.length, 0),
           );
           let offset = 0;
-          for (const chunk of received.splice(0, received.length)) {
-            recording.set(chunk, offset);
-            offset += chunk.length;
+          for (const { pcm } of received.splice(0, received.length)) {
+            recording.set(pcm, offset);
+            offset += pcm.length;
           }
           const inference = streamModel;
           text = await inference
@@ -1055,16 +1161,13 @@ const make = Effect.gen(function* () {
             );
         }
         finished = true;
-        return correct(text);
+        return { ...last, text };
       }).pipe(
-        Effect.flatMap((text) =>
-          finalizeTranscript(
+        Effect.flatMap((last) =>
+          Effect.zipWith(finalizePassages, finalizePassage(last), (finished, text) => ({
             text,
-            options,
-            translateToEnglish ? "en" : language === "auto" ? undefined : language,
-            definition.id,
-            customWords,
-          ),
+            ...finished,
+          })),
         ),
       ),
     };

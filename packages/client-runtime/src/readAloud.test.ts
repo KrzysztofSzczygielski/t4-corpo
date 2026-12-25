@@ -857,3 +857,122 @@ it("toggles a reply's reading: read, cancel while speech is made, stop, and resu
   await controller.toggle("1", "reply", settings);
   expect(controller.getSnapshot().status).toBe("idle");
 });
+
+/** A controller whose replies play until `finish`, with the texts it played and what it pauses. */
+function automaticReading() {
+  const settings = {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "system" as "system" | "off",
+    automatic: true,
+  };
+  const heard: string[] = [];
+  let playing = deferred<void>();
+  const controller = createReadAloudController(
+    async (text) => {
+      if (text === "Broken.") throw new Error("No voice");
+      const finished = deferred<void>();
+      return {
+        play: async () => {
+          heard.push(text);
+          playing = finished;
+        },
+        pause: () => {},
+        stop: () => finished.resolve(),
+        finished: finished.promise,
+      };
+    },
+    undefined,
+    (markdown) => (markdown.includes("$x$") ? Promise.resolve((tex: string) => tex) : undefined),
+  );
+  const status = () => {
+    const { id, status } = controller.getSnapshot();
+    return id === null ? status : `${id} ${status}`;
+  };
+  return {
+    controller,
+    settings,
+    heard,
+    status,
+    comes: (id: string, text: string) => controller.readNext(id, text, () => settings),
+    finish: async () => {
+      playing.resolve();
+      await vi.waitFor(() => expect(status()).not.toContain("loading"));
+    },
+  };
+}
+
+it("reads replies that come by themselves in turn, and none after a stop or a failure", async () => {
+  const { controller, settings, heard, status, comes, finish } = automaticReading();
+  const all = [
+    comes("a:1", "Formula $x$."),
+    comes("a:2", "Second."),
+    comes("a:3", "Third."),
+    comes("a:4", "Fourth."),
+  ];
+  await vi.waitFor(() => expect(status()).toBe("a:1 playing"));
+  await finish();
+  await vi.waitFor(() => expect(status()).toBe("a:2 playing"));
+  expect(controller.isUnasked("a:2")).toBe(true);
+  // Asked for by hand, the third is read now, and not again when its turn comes.
+  void controller.start("a:3", "Third.", settings);
+  await vi.waitFor(() => expect(status()).toBe("a:3 playing"));
+  expect(controller.isUnasked("a:3")).toBe(false);
+  await finish();
+  await vi.waitFor(() => expect(status()).toBe("a:4 playing"));
+  void comes("a:5", "Fifth.");
+  controller.stop();
+  await Promise.all(all);
+  expect(status()).toBe("idle");
+  expect(controller.isReadOut()).toBe(false);
+
+  const failing = [comes("a:6", "Broken."), comes("a:7", "Seventh.")];
+  await Promise.all(failing);
+  expect(controller.getSnapshot()).toEqual({ id: "a:6", status: "error", error: "No voice" });
+
+  // Turned off while one waits for its turn, that one stays unread.
+  void comes("a:8", "Eighth.");
+  const last = comes("a:9", "Ninth.");
+  await vi.waitFor(() => expect(status()).toBe("a:8 playing"));
+  settings.automatic = false;
+  await finish();
+  await last;
+  // Neither is one that comes while no voice is chosen, or that says nothing.
+  Object.assign(settings, { automatic: true, provider: "off" });
+  await comes("a:10", "Tenth.");
+  settings.provider = "system";
+  await comes("a:11", " \n");
+  expect(heard).toEqual(["Formula x.", "Second.", "Third.", "Fourth.", "Eighth."]);
+});
+
+it("reads nothing while someone speaks, and then the newest reply instead of the one they spoke over", async () => {
+  const { controller, heard, status, comes, finish } = automaticReading();
+  void comes("a:1", "First.");
+  await vi.waitFor(() => expect(status()).toBe("a:1 playing"));
+  controller.setQuiet(true);
+  expect(status()).toBe("a:1 paused");
+  void comes("a:2", "Second.");
+  await Promise.resolve();
+  expect(status()).toBe("a:1 paused");
+  controller.setQuiet(false);
+  await vi.waitFor(() => expect(status()).toBe("a:2 playing"));
+
+  // Paused by hand, a reading keeps its place until it is resumed and over.
+  controller.pause();
+  void comes("a:3", "Third.");
+  controller.setQuiet(true);
+  controller.setQuiet(false);
+  expect(status()).toBe("a:2 paused");
+  await controller.resume();
+  await finish();
+  await vi.waitFor(() => expect(status()).toBe("a:3 playing"));
+
+  // A thread that is left takes its replies along, and only its own.
+  void comes("b:4", "Fourth.");
+  void comes("a:5", "Fifth.");
+  controller.leave((id) => id.startsWith("a:"));
+  await vi.waitFor(() => expect(status()).toBe("b:4 playing"));
+  await finish();
+  await vi.waitFor(() => expect(status()).toBe("idle"));
+  expect(controller.isReadOut()).toBe(true);
+  expect(heard).toEqual(["First.", "Second.", "Second.", "Third.", "Fourth."]);
+});

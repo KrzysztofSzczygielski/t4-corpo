@@ -57,6 +57,7 @@ import { wordsHast } from "~/markdown/wordsHast";
 import { TimelineRowCtx } from "./timelineRowContext";
 import { collectThreadFindRanges } from "./threadFindHighlights";
 import { __setClientSettingsForTests } from "../../hooks/useSettings";
+import { readAloudController } from "../../speech/readAloud";
 import { rememberTimelinePosition } from "./timelineScrollAnchoring";
 import { formatComposerContextReference } from "@t3tools/shared/composerContextReferences";
 
@@ -1594,6 +1595,182 @@ describe("MessagesTimeline citations", () => {
   });
 });
 
+describe("MessagesTimeline reading aloud", () => {
+  const PARAGRAPHS = Array.from(
+    { length: 24 },
+    (_, index) => `Paragraph${index} says a few words about the warehouse.`,
+  );
+  const REPLY = PARAGRAPHS.join("\n\n");
+  const NEXT_QUESTION = MessageId.make("next-question");
+
+  /** The system's speech engine, saying the words a test names. */
+  function speechEngine() {
+    let speaking: SpeechSynthesisUtterance | undefined;
+    const stubs = new DisposableStack();
+    stubs.use(vi.spyOn(speechSynthesis, "cancel").mockImplementation(() => {}));
+    stubs.use(
+      vi.spyOn(speechSynthesis, "speak").mockImplementation((utterance) => {
+        speaking = utterance;
+      }),
+    );
+    const heard = (type: string, charIndex = 0) => {
+      const utterance = speaking!;
+      const event = new SpeechSynthesisEvent(type, { utterance, name: "word", charIndex });
+      return act(() => utterance.dispatchEvent(event));
+    };
+    return {
+      isSpeaking: () => speaking !== undefined,
+      say: (word: string) => heard("boundary", speaking!.text.indexOf(word)),
+      finish: () => heard("end"),
+      [Symbol.dispose]: () => stubs.dispose(),
+    };
+  }
+
+  function FollowedThread({ entries, threadKey }: { entries: Entry[]; threadKey: string }) {
+    const [staticProps] = useState(baseProps);
+    const listRef = useRef<LegendListRef | null>(null);
+    const [anchor, setTimelineAnchor] = useState<{
+      readonly threadKey: string | null;
+      readonly messageId: MessageId | null;
+    }>({ threadKey, messageId: null });
+    const follow = useTimelineFollow({
+      legendListRef: listRef,
+      composerTimelineInset: 0,
+      routeThreadKey: threadKey,
+      activeThreadKey: threadKey,
+      isServerThread: false,
+      serverProjection: null,
+      threadStatus: "live",
+      activeActivityRun: null,
+      activeRunningTurnId: null,
+      timelineEntries: entries,
+      timelineAnchorMessageId: anchor.messageId,
+      setTimelineAnchor,
+    });
+    return (
+      <div className="relative flex h-96 w-[640px] flex-col">
+        <MessagesTimeline
+          {...staticProps}
+          listRef={listRef}
+          routeThreadKey={threadKey}
+          displayThreadKey={threadKey}
+          timelineEntries={entries}
+          anchorMessageId={anchor.messageId}
+          onAnchorReady={follow.onTimelineAnchorReadyStable}
+          onAnchorSizeChanged={follow.onTimelineAnchorSizeChangedStable}
+          liveFollowEnabled={follow.timelineLiveFollowEnabled}
+          onIsAtEndChange={follow.onIsAtEndChangeStable}
+          onViewportAttach={follow.attachTimelineViewport}
+        />
+        <button type="button" onClick={() => follow.anchorNewTurn(threadKey, NEXT_QUESTION)}>
+          Send
+        </button>
+        {follow.showScrollToBottom ? (
+          <ScrollToEndButton
+            summary={null}
+            bottom={4}
+            onScrollToEnd={() => follow.scrollToEnd(true)}
+          />
+        ) : null}
+      </div>
+    );
+  }
+
+  /** A thread that shows the end of a long reply, whose words are then read by themselves. */
+  async function readReply() {
+    await using resources = new AsyncDisposableStack();
+    resources.defer(() => act(() => readAloudController.stop()));
+    const speech = resources.use(speechEngine());
+    const threadKey = `environment-local:thread-read-${Math.random().toString(36).slice(2)}`;
+    const entries = [
+      ...Array.from({ length: 6 }, (_, index) => message(`Earlier ${index}`, {}, `old-${index}`)),
+      message("What is new?", {}, "question"),
+      message(REPLY, { role: "assistant" }, "reply"),
+    ];
+    const thread = (shown: Entry[]) => <FollowedThread entries={shown} threadKey={threadKey} />;
+    const screen = resources.use(await renderElement(thread(entries)));
+    const viewport = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+    const fromEnd = () => viewport.scrollHeight - viewport.scrollTop - viewport.clientHeight;
+    await vi.waitFor(() => {
+      expect(viewport.scrollHeight).toBeGreaterThan(viewport.clientHeight * 2);
+      expect(fromEnd()).toBeLessThanOrEqual(2);
+    });
+    void readAloudController.readNext(`${threadKey}:reply`, REPLY, () => ({
+      ...DEFAULT_CLIENT_SETTINGS.readAloud,
+      provider: "system",
+      automatic: true,
+    }));
+    await vi.waitFor(() => expect(speech.isSpeaking()).toBe(true));
+    const isShown = (text: string) => {
+      const row = [...viewport.querySelectorAll("p")].find((p) => p.textContent?.includes(text));
+      const box = row?.getBoundingClientRect();
+      const view = viewport.getBoundingClientRect();
+      return box !== undefined && box.top >= view.top && box.bottom <= view.bottom;
+    };
+    const owned = resources.move();
+    return {
+      screen,
+      viewport,
+      speech,
+      fromEnd,
+      isShown,
+      grow: (question: string, ...replies: string[]) =>
+        screen.rerender(
+          thread([
+            ...entries,
+            message(question, {}, NEXT_QUESTION),
+            ...replies.map((text) => message(text, { role: "assistant" }, "next-reply")),
+          ]),
+        ),
+      [Symbol.asyncDispose]: () => owned.disposeAsync(),
+    };
+  }
+
+  it("leads the view until the reply is read out, then follows the end again", async () => {
+    await using reading = await readReply();
+    const { screen, speech, viewport } = reading;
+    await speech.say("Paragraph0");
+    await vi.waitFor(() => expect(reading.isShown("Paragraph0")).toBe(true));
+
+    // The thread grows, such as by a turn that was queued, and must not scroll the words away.
+    const seen: number[] = [];
+    viewport.addEventListener("scroll", () => seen.push(reading.fromEnd()));
+    await reading.grow("Queued earlier", REPLY);
+    await speech.say("Paragraph1");
+    await expect.element(screen.getByRole("button", { name: "Scroll to end" })).toBeVisible();
+    await speech.say("Paragraph2");
+    expect(reading.isShown("Paragraph2")).toBe(true);
+    expect(seen.filter((distance) => distance < viewport.clientHeight)).toEqual([]);
+
+    await speech.say("Paragraph12");
+    await vi.waitFor(() => expect(reading.isShown("Paragraph12")).toBe(true));
+    await speech.finish();
+    await vi.waitFor(() => expect(reading.fromEnd()).toBeLessThanOrEqual(2));
+    await expect
+      .element(screen.getByRole("button", { name: "Scroll to end" }))
+      .not.toBeInTheDocument();
+  });
+
+  it("follows a message sent meanwhile and its reply while the voice reads on", async () => {
+    await using reading = await readReply();
+    const { screen, speech } = reading;
+    await speech.say("Paragraph0");
+    await vi.waitFor(() => expect(reading.isShown("Paragraph0")).toBe(true));
+    await click(screen.button("Send"));
+    await reading.grow("And now?");
+    await vi.waitFor(() => expect(reading.fromEnd()).toBeLessThanOrEqual(2));
+
+    // Long after the send, a word that is read shows above the message and still leaves the view.
+    using clock = vi.spyOn(performance, "now").mockReturnValue(performance.now() + 60_000);
+    await speech.say("Paragraph22");
+    expect(reading.isShown("Paragraph22")).toBe(true);
+    clock.mockRestore();
+    await reading.grow("And now?", PARAGRAPHS.slice(0, 5).join("\n\n"));
+    await vi.waitFor(() => expect(reading.fromEnd()).toBeLessThanOrEqual(2));
+    expect(readAloudController.getSnapshot().status).toBe("playing");
+  });
+});
+
 describe("MessagesTimeline automation prompts", () => {
   it("folds an automation prompt into a bubble titled by its task", async () => {
     setup({ scheduledTasks: [{ id: TASK_ID, title: "Nightly triage" }] });
@@ -2901,4 +3078,37 @@ it("restores timeline minimap interactivity after mouse release in a thread pop-
   await vi.waitFor(() => {
     expect(rail.className).toContain("pointer-events-auto");
   });
+});
+
+it("hands the reply of a turn that ends in the open thread to automatic reading", async () => {
+  using readNext = vi.spyOn(readAloudController, "readNext").mockResolvedValue(undefined);
+  const props = baseProps();
+  const runId = RunId.make("run-1");
+  const providerInstanceId = ProviderInstanceId.make("codex");
+  const timeline = (status: "running" | "completed", text: string) => (
+    <MessagesTimeline
+      {...props}
+      runs={[
+        {
+          id: runId,
+          ordinal: 1,
+          providerInstanceId,
+          modelSelection: { instanceId: providerInstanceId, model: "gpt-5" },
+          status,
+        },
+      ]}
+      timelineEntries={[
+        message("Is it done?", { runId }, "question"),
+        message(text, { role: "assistant", runId, streaming: status === "running" }, "reply"),
+      ]}
+    />
+  );
+  await using screen = await renderElement(timeline("running", "It"));
+  expect(readNext).not.toHaveBeenCalled();
+  await screen.rerender(timeline("completed", "It is."));
+  expect(readNext).toHaveBeenCalledExactlyOnceWith(
+    `${props.routeThreadKey}:reply`,
+    "It is.",
+    expect.any(Function),
+  );
 });

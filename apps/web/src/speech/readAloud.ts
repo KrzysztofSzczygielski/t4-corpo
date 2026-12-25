@@ -12,6 +12,7 @@ import { canCapturePlayback, playbackLevels } from "./playbackLevels";
 import { detectHighlightDelay, highlightDelaySeconds } from "./readAloudDelay";
 import { runEnvironmentSpeech } from "./runEnvironmentSpeech";
 import { openStreamedAudio } from "./streamedAudio";
+import { followVoiceInput } from "./voiceInputSession";
 
 function systemPlayback(
   text: string,
@@ -155,6 +156,9 @@ export const readAloudController = createReadAloudController(
   prepareReadAloudMath,
   environmentReadAloud.makeAhead,
 );
+
+// The microphone would hear the voice, and nobody listens while speaking.
+followVoiceInput((active) => readAloudController.setQuiet(active));
 
 function holds(ranges: TimeRanges, seconds: number) {
   for (let index = 0; index < ranges.length; index++)

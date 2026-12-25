@@ -445,6 +445,9 @@ export function readAloudButtonAction(state: ReadAloudState, id: string) {
   return state.status === "paused" ? ("resume" as const) : ("read" as const);
 }
 
+const readsReplies = (settings: ReadAloudSettings) =>
+  settings.automatic && settings.provider !== "off";
+
 export function createReadAloudController(
   /** `from` is the offset in `text` where the audio should start, after a spoken lead-in. */
   prepare: (
@@ -473,6 +476,8 @@ export function createReadAloudController(
     }
   };
   let paused = false;
+  // Paused because someone started to speak, not by a click, so a new reply takes its place.
+  let interrupted = false;
   let starting = false;
   // The spoken range of the chunk `playback` speaks, and the word it is on, for seeking. Its
   // audio begins at `chunkFrom`, after any lead-in that was spoken only for context.
@@ -531,6 +536,8 @@ export function createReadAloudController(
   } | null = null;
   // Counts starts and user stops, so a start still waiting for its words knows it was superseded.
   let requests = 0;
+  // The last of them that is not waiting any more.
+  let opened = 0;
   // Only replies with formulas or emoji wait for their words, so others start in the same turn.
   const wordsFor = (markdown: string): ReadAloudWords | Promise<ReadAloudWords> => {
     const math = prepareMath(markdown);
@@ -541,21 +548,50 @@ export function createReadAloudController(
       emoji: emoji && (await emoji.catch(() => undefined)),
     }))();
   };
+  // Replies that came by themselves while another was read, or while someone was speaking.
+  let waiting: {
+    readonly id: string;
+    readonly markdown: string;
+    readonly settings: () => ReadAloudSettings;
+    readonly done: () => void;
+  }[] = [];
+  let quiet = false;
+  // The message that is read without a click on it, if that is what is read.
+  let unasked: string | null = null;
+  let readOut = false;
+  const forget = (matches: (id: string) => boolean) => {
+    for (const reply of waiting) if (matches(reply.id)) reply.done();
+    waiting = waiting.filter((reply) => !matches(reply.id));
+  };
+  const readWaiting = () => {
+    const isBusy = requests !== opened || state.status === "loading" || state.status === "playing";
+    if (quiet || isBusy || (state.status === "paused" && !interrupted)) return;
+    const [next] = waiting;
+    if (!next) return;
+    const settings = next.settings();
+    if (!readsReplies(settings)) return forget(() => true);
+    waiting.shift();
+    unasked = next.id;
+    void readInTurn(next.id, next.markdown, settings).finally(next.done);
+  };
   const release = () => {
     reading = null;
     stopFollowing();
     active?.abort();
     active = null;
     paused = false;
+    interrupted = false;
     starting = false;
     resumePending?.();
     resumePending = null;
     if (playback) dispose(playback);
     playback = null;
+    readOut = false;
     publish({ id: null, status: "idle" });
   };
   const stop = () => {
-    requests++;
+    opened = ++requests;
+    forget(() => true);
     release();
   };
   /**
@@ -564,7 +600,7 @@ export function createReadAloudController(
    * Speech is made only from that block on, so a jump does not wait for what comes before it.
    * On a speed change, `resumeAt` keeps the spoken offset and preserves the current pause state.
    */
-  const start = async (
+  const read = async (
     id: string,
     markdown: string,
     settings: ReadAloudSettings,
@@ -576,6 +612,7 @@ export function createReadAloudController(
     const pendingWords = wordsFor(markdown);
     const words = pendingWords instanceof Promise ? await pendingWords : pendingWords;
     if (request !== requests) return;
+    opened = request;
     const speech = readAloudSpeech(markdown, settings.skipCodeBlocks, words);
     const offset =
       from === undefined
@@ -663,7 +700,9 @@ export function createReadAloudController(
         dispose(next);
         playback = null;
       }
-      if (active === owner) release();
+      if (active !== owner) return;
+      release();
+      readOut = true;
     } catch (error) {
       if (active !== owner) return;
       const message =
@@ -672,8 +711,20 @@ export function createReadAloudController(
           : (await getMessages())(msg("Could not read this response."));
       if (active !== owner) return;
       release();
+      // The next one would most likely fail the same way.
+      forget(() => true);
       publish({ id, status: "error", error: message });
     }
+  };
+  /** Reads as `read` does, and what waits for its turn once that is over. */
+  const readInTurn = async (...reply: Parameters<typeof read>) => {
+    forget((id) => id === reply[0]);
+    await read(...reply);
+    readWaiting();
+  };
+  const start = (...reply: Parameters<typeof read>) => {
+    unasked = null;
+    return readInTurn(...reply);
   };
   const isReading = (id: string) =>
     reading?.id === id && state.status !== "idle" && state.status !== "error";
@@ -694,6 +745,39 @@ export function createReadAloudController(
       };
     },
     stop,
+    /**
+     * Reads a reply that just arrived, once nothing else is read or said, if `settings` ask for it
+     * now and still do then. Resolves when it was read or dropped.
+     */
+    readNext(id: string, markdown: string, settings: () => ReadAloudSettings) {
+      return new Promise<void>((done) => {
+        if (!readsReplies(settings()) || !markdown.trim()) return done();
+        waiting.push({ id, markdown, settings, done });
+        readWaiting();
+      });
+    },
+    /** Whether message `id` began to be read by itself, so its reader may look at something else. */
+    isUnasked: (id: string) => unasked === id,
+    /** Whether the last reading went on to its end, rather than being stopped. */
+    isReadOut: () => readOut,
+    /** Stops what is read or waits to be read of the messages that `matches` finds. */
+    leave(matches: (id: string) => boolean) {
+      forget(matches);
+      if (state.id === null || !matches(state.id)) return;
+      opened = ++requests;
+      release();
+      readWaiting();
+    },
+    /** While someone speaks to the app nothing is read: a reading pauses and new replies wait. */
+    setQuiet(next: boolean) {
+      if (quiet === next) return;
+      quiet = next;
+      if (!next) readWaiting();
+      else if (state.status === "playing" || state.status === "loading") {
+        controller.pause();
+        interrupted = true;
+      }
+    },
     pause() {
       if (disposing || !active || (state.status !== "playing" && state.status !== "loading"))
         return;
@@ -704,6 +788,7 @@ export function createReadAloudController(
     async resume() {
       if (state.status !== "paused" || !active) return;
       paused = false;
+      interrupted = false;
       if (resumePending) {
         const resume = resumePending;
         resumePending = null;

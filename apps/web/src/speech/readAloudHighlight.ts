@@ -24,8 +24,12 @@ const FILE_LABEL_SELECTOR = "[data-slot=context-chip-label]";
 const FOLLOW_PAUSE_MS = 3_000;
 /** Following holds still this long after the pointer lands on a word, so a click hits that word. */
 const HOVER_HOLD_MS = 1_500;
-/** The word stays in the middle of what shows of the timeline; leaving that scrolls it to 40%. */
-const FOLLOW_BAND = { top: 0.2, bottom: 0.8, target: 0.4 };
+/** The word stays in this part of what shows of the timeline; leaving that scrolls it to 40%. */
+const FOLLOW_BAND = { top: 0.05, bottom: 0.8, target: 0.4 };
+/** After a reading the view waits this long for the next one before it leaves the last word. */
+const LET_GO_MS = 500;
+/** The scroll element of a timeline. */
+const TIMELINE_SELECTOR = ".messages-timeline-scroll";
 /** The elements read aloud as one block each; matches `rehypeSpeechOffsets`. */
 const SPEECH_BLOCK_SELECTOR = "p, li, h1, h2, h3, h4, h5, h6, tr, pre";
 /** Elements that keep their own clicks: links, controls, code blocks, and math. */
@@ -58,6 +62,17 @@ let marked: HTMLElement | null = null;
 const awayListeners = new Set<() => void>();
 // One per mounted timeline; each reveals only replies in its own thread.
 const revealers = new Set<(id: string) => boolean>();
+/** The end of the thread that a timeline shows, which it can follow as the thread grows. */
+interface ThreadEnd {
+  readonly isFollowed: () => boolean;
+  /** Stops following it. The way back follows it where the view is still there, or else `goes`. */
+  readonly leave: () => (goes: boolean) => void;
+}
+// One per mounted timeline, by its scroll element.
+const ends = new Map<HTMLElement, ThreadEnd>();
+let returnToEnd: ReturnType<ThreadEnd["leave"]> | null = null;
+// Lets go of the view after a reading.
+let ending: ReturnType<typeof setTimeout> | undefined;
 
 function setAway(next: typeof away) {
   if (next === away) return;
@@ -73,6 +88,14 @@ function visibleView(timeline: HTMLElement) {
     ?.querySelector("[data-chat-composer-overlay]")
     ?.getBoundingClientRect().top;
   return { top, bottom: cover !== undefined && cover > top ? Math.min(cover, bottom) : bottom };
+}
+
+function isInView(root: HTMLElement) {
+  const timeline = root.closest<HTMLElement>(TIMELINE_SELECTOR);
+  if (!timeline) return false;
+  const view = visibleView(timeline);
+  const { top, bottom } = root.getBoundingClientRect();
+  return top < view.bottom && bottom > view.top;
 }
 
 function measureAway() {
@@ -106,10 +129,55 @@ export function setReadAloudRevealer(next: (id: string) => boolean) {
 export function returnToReadAloud() {
   if (!readingId) return;
   userScrolledAt = null;
-  if (readingRange?.startContainer.isConnected) return follow(readingRange, true);
-  for (const reveal of revealers) {
-    if (reveal(readingId)) return;
+  if (readingRange?.startContainer.isConnected) return follow(readingRange, true, true);
+  reveal(readingId);
+}
+
+function reveal(id: string) {
+  leaveEnd();
+  for (const show of revealers) {
+    if (show(id)) return;
   }
+}
+
+/** Lends the view of `timeline` to the words being read, which lead it in place of its end. */
+export function lendReadAloudView(timeline: HTMLElement, end: ThreadEnd) {
+  ends.set(timeline, end);
+  return () => {
+    ends.delete(timeline);
+  };
+}
+
+/** The user moves `timeline` elsewhere, such as to a message they sent: reading lets go of it. */
+export function leaveReadAloud(timeline: HTMLElement | undefined) {
+  if (scroller && scroller === timeline) markUserScroll();
+}
+
+/** Following the end would scroll the thread away from the word being read as it grows. */
+function leaveEnd() {
+  const end = scroller && ends.get(scroller);
+  if (end?.isFollowed()) returnToEnd = end.leave();
+}
+
+/** A reply begins to be read. One the user did not ask for leads the view only where they look. */
+function begin(id: string, root: HTMLElement | undefined) {
+  const timeline = root?.closest<HTMLElement>(TIMELINE_SELECTOR);
+  if (timeline && timeline !== scroller) letGo();
+  const goesOn = ending !== undefined && userScrolledAt === null;
+  clearTimeout(ending);
+  ending = undefined;
+  const leads = goesOn || !readAloudController.isUnasked(id) || (root && isInView(root));
+  userScrolledAt = leads ? null : performance.now();
+  if (goesOn && !root) reveal(id);
+}
+
+/** Reading is over: its timeline follows the end again, and goes there from a reply read out. */
+function letGo() {
+  clearTimeout(ending);
+  ending = undefined;
+  returnToEnd?.(userScrolledAt === null && readAloudController.isReadOut());
+  returnToEnd = null;
+  watchScroller(null);
 }
 
 const supported = () =>
@@ -178,6 +246,8 @@ function formulaAt(root: HTMLElement, start: number, end: number) {
  */
 function markReading() {
   const { id, status } = readAloudController.getSnapshot();
+  // While it waits, a composer that grows with the user's words moves the end of the thread again.
+  if (status === "paused") returnToEnd?.(false);
   const reading = id !== null && status !== "idle" && status !== "error";
   const root = (reading && roots.get(id)) || null;
   if (root === marked) return;
@@ -194,19 +264,19 @@ function paint() {
   for (const element of tinted) delete element.dataset.readAloud;
   tinted = [];
   if (!highlight) {
+    if (readingId) ending ??= setTimeout(letGo, LET_GO_MS);
     readingId = null;
     alignedBlock = null;
     readingRange = null;
     highlights.hover.clear();
-    watchScroller(null);
     measureAway();
     return;
   }
+  const root = roots.get(highlight.id);
   if (highlight.id !== readingId) {
     readingId = highlight.id;
-    userScrolledAt = null;
+    begin(highlight.id, root);
   }
-  const root = roots.get(highlight.id);
   const found = root?.isConnected ? blockElement(root, highlight) : null;
   const block = found?.element;
   // A word spoken for a formula has no cue: the formula is tinted as one word.
@@ -220,8 +290,8 @@ function paint() {
       tint(formula, "word");
       readingRange = document.createRange();
       readingRange.selectNode(formula);
-      watchScroller(formula.closest<HTMLElement>(".messages-timeline-scroll"));
-      follow(readingRange);
+      watchScroller(formula.closest<HTMLElement>(TIMELINE_SELECTOR));
+      follow(readingRange, highlight.spoken);
     }
     return measureAway();
   }
@@ -246,9 +316,9 @@ function paint() {
     tint(formula, "word");
     formulaRange.selectNode(formula);
   }
-  watchScroller(block.closest<HTMLElement>(".messages-timeline-scroll"));
+  watchScroller(block.closest<HTMLElement>(TIMELINE_SELECTOR));
   readingRange = wordRange ?? formulaRange ?? blockRange;
-  follow(readingRange);
+  follow(readingRange, highlight.spoken);
   measureAway();
 }
 
@@ -544,7 +614,7 @@ function range(text: SpokenText, start: number, end: number) {
   return result;
 }
 
-function follow(target: Range | null, force = false) {
+function follow(target: Range | null, spoken: boolean, force = false) {
   if (!target || !scroller) return;
   if (!force && hoveredAt !== null && performance.now() - hoveredAt < HOVER_HOLD_MS) return;
   const rect = target.getClientRects()[0] ?? target.getBoundingClientRect();
@@ -553,15 +623,18 @@ function follow(target: Range | null, force = false) {
   const height = view.bottom - view.top;
   if (userScrolledAt !== null && !force) {
     if (performance.now() - userScrolledAt < FOLLOW_PAUSE_MS) return;
-    // Never pull the user back; follow again once they bring the word into view themselves.
-    if (rect.bottom < view.top || rect.top > view.bottom) return;
+    // Never pull the user back; follow again once they bring the word into view themselves. It can
+    // also show where they have the thread follow its end, such as above a message they sent.
+    if (rect.bottom < view.top || rect.top > view.bottom || ends.get(scroller)?.isFollowed())
+      return;
     userScrolledAt = null;
   }
-  if (
+  const stays =
     rect.top >= view.top + height * FOLLOW_BAND.top &&
-    rect.bottom <= view.top + height * FOLLOW_BAND.bottom
-  )
-    return;
+    rect.bottom <= view.top + height * FOLLOW_BAND.bottom;
+  // Until a first word that stays is heard, the end makes room for the player, which opens then.
+  if (spoken || !stays) leaveEnd();
+  if (stays) return;
   scroller.scrollBy({
     top: rect.top - (view.top + height * FOLLOW_BAND.target),
     behavior: window.matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
@@ -586,6 +659,8 @@ const markScrollbarDrag = (event: PointerEvent) => {
 
 function watchScroller(next: HTMLElement | null) {
   if (next === scroller) return;
+  returnToEnd?.(false);
+  returnToEnd = null;
   scroller?.removeEventListener("wheel", markUserScroll);
   scroller?.removeEventListener("touchmove", markUserScroll);
   scroller?.removeEventListener("keydown", markScrollKey);

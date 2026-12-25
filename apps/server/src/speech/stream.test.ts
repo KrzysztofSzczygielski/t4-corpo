@@ -74,7 +74,11 @@ it.live.each([
     expected: { audioEncoding: "pcm16", partialText: false },
   },
 ] as const)("passes an $client client's audio choices to the stream", ({ sent, expected }) => {
-  const stream: SpeechStream = { feed: () => Effect.never, finish: Effect.never };
+  const stream: SpeechStream = {
+    feed: () => Effect.never,
+    move: () => Effect.void,
+    finish: Effect.never,
+  };
   let wire: unknown;
   return withServer(
     (_options, choices) =>
@@ -105,9 +109,10 @@ it.live("acknowledges binary audio and returns the finalized transcript over a r
         );
         return { revision: received.length, text: { committed: "hello ", tentative: "world" } };
       }),
+    move: () => Effect.void,
     finish: Effect.sync(() => {
       expect(received).toEqual([0.25, 0.5]);
-      return "hello world";
+      return { text: "hello world" };
     }),
   };
   return withServer(
@@ -133,12 +138,54 @@ it.live("acknowledges binary audio and returns the finalized transcript over a r
   ).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest));
 });
 
+it.live("hands on moves between the audio around them, and the passages they end", () => {
+  const seen: string[] = [];
+  const stream: SpeechStream = {
+    feed: () =>
+      Effect.sync(() => {
+        seen.push("audio");
+        return { revision: seen.length, text: null, passages: ["first"] };
+      }),
+    move: (before) => Effect.sync(() => void seen.push(before)),
+    finish: Effect.succeed({ text: "last", passages: ["second", ""] }),
+  };
+  return withServer(
+    () => Effect.succeed(stream),
+    async (url) => {
+      const connection = client(url);
+      try {
+        expect(await connection.next()).toEqual({ type: "ready" });
+        connection.socket.send(new Float32Array([0.25]));
+        connection.socket.send(JSON.stringify({ type: "move", before: "Send it to " }));
+        connection.socket.send(new Float32Array([0.5]));
+        expect(await connection.next()).toMatchObject({ type: "update", revision: 1 });
+        expect(await connection.next()).toEqual({
+          type: "update",
+          revision: 3,
+          text: null,
+          passages: ["first"],
+        });
+        expect(seen).toEqual(["audio", "Send it to ", "audio"]);
+        connection.socket.send(JSON.stringify({ type: "finish" }));
+        expect(await connection.next()).toEqual({
+          type: "finished",
+          text: "last",
+          passages: ["second", ""],
+        });
+      } finally {
+        connection.socket.close();
+      }
+    },
+  ).pipe(Effect.scoped, Effect.provide(NodeHttpServer.layerTest));
+});
+
 it.live("releases in-flight inference after disconnect", () => {
   const feeding = Promise.withResolvers<void>();
   const closed = Promise.withResolvers<void>();
   const stream: SpeechStream = {
     feed: () => Effect.sync(() => feeding.resolve()).pipe(Effect.andThen(Effect.never)),
-    finish: Effect.succeed("unexpected"),
+    move: () => Effect.void,
+    finish: Effect.succeed({ text: "unexpected" }),
   };
   return withServer(
     () => Effect.acquireRelease(Effect.succeed(stream), () => Effect.sync(() => closed.resolve())),
@@ -175,9 +222,10 @@ it.live("processes pipelined audio before the finish command", () => {
         }
         return { revision: received.length, text: null };
       }),
+    move: () => Effect.void,
     finish: Effect.sync(() => {
       expect(received).toEqual([0.25, 0.5]);
-      return "done";
+      return { text: "done" };
     }),
   };
   return withServer(
@@ -218,7 +266,11 @@ it.effect("releases the stream when a started client goes silent", () =>
       }),
       writer: Effect.succeed({ write: () => Effect.void, writeAll: () => Effect.void }),
     });
-    const stream: SpeechStream = { feed: () => Effect.never, finish: Effect.never };
+    const stream: SpeechStream = {
+      feed: () => Effect.never,
+      move: () => Effect.void,
+      finish: Effect.never,
+    };
     yield* runSpeechSocket(socket, {
       startStream: () =>
         Effect.acquireRelease(Effect.succeed(stream), () => Deferred.succeed(released, undefined)),
@@ -248,7 +300,11 @@ it.effect("releases the stream when the engine never answers a frame", () =>
       }),
       writer: Effect.succeed({ write: () => Effect.void, writeAll: () => Effect.void }),
     });
-    const stream: SpeechStream = { feed: () => Effect.never, finish: Effect.never };
+    const stream: SpeechStream = {
+      feed: () => Effect.never,
+      move: () => Effect.void,
+      finish: Effect.never,
+    };
     yield* runSpeechSocket(socket, {
       startStream: () =>
         Effect.acquireRelease(Effect.succeed(stream), () => Deferred.succeed(released, undefined)),

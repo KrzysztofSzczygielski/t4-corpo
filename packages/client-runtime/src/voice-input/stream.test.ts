@@ -22,18 +22,22 @@ function connect(
   bufferedAudio?: Float32Array,
   canSend = () => true,
   wire: { readonly audioEncoding?: "pcm16"; readonly partialText?: boolean } = {},
+  before?: string,
 ) {
   const socket = new TestSocket();
   const abort = new AbortController();
   const onText = vi.fn();
+  const onPassage = vi.fn();
   const onError = vi.fn();
   const stream = openSpeechStream({
     url: "wss://environment.test/ws/voice",
     options: DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS,
     ...wire,
+    ...(before === undefined ? {} : { before }),
     signal: abort.signal,
     canSend,
     onText,
+    onPassage,
     onError,
     createSocket: () => socket as unknown as WebSocket,
   });
@@ -48,7 +52,7 @@ function connect(
     expect(socket.sent).toHaveLength(0);
   }
   socket.receive({ type: "ready" });
-  return { socket, abort, onText, onError, stream };
+  return { socket, abort, onText, onPassage, onError, stream };
 }
 
 it("drains ordered PCM before finishing and replaces tentative hypotheses", async () => {
@@ -144,4 +148,60 @@ it("sends negotiated PCM16 in merged frames and accepts acknowledgements without
   socket.receive({ type: "finished", text: "hello" });
   await expect(final).resolves.toBe("hello");
   expect(onText).not.toHaveBeenCalled();
+});
+
+it("sends a move between the audio around it and keeps the words of both places apart", async () => {
+  const { socket, stream, onText, onPassage } = connect();
+  stream.feed(new Float32Array([0.1]));
+  stream.feed(new Float32Array([0.2]));
+  stream.feed(new Float32Array([0.3]));
+  stream.move("x".repeat(300) + "Jadę do ");
+  stream.feed(new Float32Array([0.4]));
+  stream.feed(new Float32Array([0.5]));
+  expect(socket.sent).toHaveLength(2);
+  // Still about the audio from before the move, whose words the editor already holds.
+  socket.receive({ type: "update", revision: 1, text: { committed: "Tomka", tentative: "" } });
+  expect(new Float32Array((socket.sent[2] as Uint8Array).slice().buffer)).toHaveLength(1);
+  expect(JSON.parse(socket.sent[3] as string)).toEqual({
+    type: "move",
+    before: `${"x".repeat(192)}Jadę do `,
+  });
+  expect(onText).not.toHaveBeenCalled();
+  socket.receive({ type: "update", revision: 2, text: null });
+  // Audio after a move is merged only with other audio after it.
+  expect(new Float32Array((socket.sent[4] as Uint8Array).slice().buffer)).toHaveLength(2);
+  socket.receive({
+    type: "update",
+    revision: 3,
+    text: { committed: "", tentative: "Tom" },
+    passages: ["Jadę do Tomka."],
+  });
+  expect(onPassage.mock.calls).toEqual([["Jadę do Tomka."]]);
+  expect(onText.mock.calls).toEqual([[{ committed: "", tentative: "Tom" }]]);
+  stream.move("Jadę do Tomasza");
+  const final = stream.finish();
+  expect(socket.sent.at(-1)).toBe('{"type":"finish"}');
+  expect(JSON.parse(socket.sent.at(-2) as string).type).toBe("move");
+  socket.receive({ type: "finished", text: "jutro.", passages: ["Tomasza"] });
+  await expect(final).resolves.toBe("jutro.");
+  expect(onPassage.mock.calls).toEqual([["Jadę do Tomka."], ["Tomasza"]]);
+});
+
+it("tells the environment what is in front of the first words", async () => {
+  const { socket, stream, onText, onPassage } = connect(undefined, undefined, {}, "Jadę do ");
+  expect(socket.sent.map((command) => JSON.parse(command as string))).toEqual([
+    { type: "move", before: "Jadę do " },
+  ]);
+  stream.feed(new Float32Array([0.1]));
+  socket.receive({
+    type: "update",
+    revision: 1,
+    text: { committed: "", tentative: "domu" },
+    passages: [""],
+  });
+  expect(onText).toHaveBeenCalledTimes(1);
+  expect(onPassage).not.toHaveBeenCalled();
+  const final = stream.finish();
+  socket.receive({ type: "finished", text: "domu.", passages: ["too many"] });
+  await expect(final).rejects.toThrow("Unexpected speech stream response");
 });

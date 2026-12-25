@@ -27,6 +27,7 @@ import {
 import {
   FOLLOWING,
   initialTimelineFollow,
+  navigationLeavesReading,
   navigationReleasesFollow,
   transitionTimelineFollow,
   type TimelineFollow,
@@ -40,6 +41,7 @@ import {
   releaseChatTimelineAnchor,
   shouldReleaseTimelineAnchorForToolActivity,
 } from "../ChatView.logic";
+import { leaveReadAloud, lendReadAloudView } from "../../speech/readAloudHighlight";
 import type { Dispatch, RefObject } from "react";
 import type { ThreadStructure } from "@t3tools/client-runtime/state/shell";
 import type { deriveThreadActivityRun } from "@t3tools/client-runtime/state/thread-execution";
@@ -375,6 +377,20 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     });
   };
   const scrollToEndStable = useStableCallback(scrollToEnd);
+  /** Scrolls to the end for the user, also away from what is read aloud. */
+  const goToEnd = useStableCallback((animated: boolean = false) => {
+    leaveReadAloud(viewportRef.current?.scrollNode);
+    scrollToEnd(animated);
+  });
+  const leaveEndForReading = useStableCallback(() => {
+    viewportRef.current?.navigate({ releasesFollow: true, reading: true });
+    return (goes: boolean) => {
+      const follow = readCurrentFollow();
+      if (readCurrentVisit() !== visit || follow.mode === "following") return;
+      if (follow.atEnd) followStore.dispatch(visit, { type: "followEnd" });
+      else if (goes) scrollToEndStable(true);
+    };
+  });
 
   const boundaryScrollRef = useRef<{
     key: "Home" | "End";
@@ -399,7 +415,10 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     const list = legendListRef.current;
     if (!viewport || !list || boundaryScrollRef.current?.key === key) return;
     if (key === "Home") viewport.navigate({ releasesFollow: true });
-    else followEnd();
+    else {
+      leaveReadAloud(viewport.scrollNode);
+      followEnd();
+    }
     const scroll = new AbortController();
     boundaryScrollRef.current = { key, visit, controller: scroll };
     void scrollToTimelineBoundary(viewport, list, key, scroll.signal, loadOldestHistory).finally(
@@ -439,6 +458,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
 
   const handleNavigation = (navigation: TimelineNavigation) => {
     cancelBoundaryScroll();
+    if (navigationLeavesReading(navigation)) leaveReadAloud(viewportRef.current?.scrollNode);
     const awayFromEnd = () => resolveTimelineIsAtEnd(legendListRef.current?.getState()) === false;
     const releases = navigationReleasesFollow(navigation, {
       contentScrollsUp: timelineRealContentOverflowsViewport,
@@ -454,6 +474,10 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   const attachTimelineViewport = (viewport: TimelineViewport) => {
     viewportRef.current = viewport;
     const unsubscribe = viewport.subscribe(handleNavigationStable);
+    const stopLending = lendReadAloudView(viewport.scrollNode, {
+      isFollowed: () => readCurrentFollow().mode === "following",
+      leave: leaveEndForReading,
+    });
     const controller = createPageScrollController({
       getContainer: () => viewport.scrollNode,
       getScrollPaddingBottomPx: followStore.readComposerOverlayHeight,
@@ -462,6 +486,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     pageScrollControllerRef.current = controller;
     return () => {
       unsubscribe();
+      stopLending();
       controller.dispose();
       cancelBoundaryScroll();
       if (pageScrollControllerRef.current === controller) pageScrollControllerRef.current = null;
@@ -626,10 +651,22 @@ export function useTimelineFollow(input: TimelineFollowInput) {
   /** Arms the anchor for a message the user just sent, before its run exists. */
   const anchorNewTurn = (threadKey: string, messageId: MessageId) => {
     if (boundaryScrollRef.current?.visit === visit) cancelBoundaryScroll();
+    const scrollNode = viewportRef.current?.scrollNode;
+    leaveReadAloud(scrollNode);
     followStore.dispatch(visit, { type: "followEnd" });
     visitScroll().showScrollDebouncer.cancel();
     setShowScrollToBottom(false);
     setTimelineAnchor({ threadKey, messageId });
+    // The list keeps to its end only from nearby. Further up, such as at a word that was read
+    // aloud, the message would not show.
+    const isAtEnd =
+      !scrollNode ||
+      resolveTimelineIsAtEnd({
+        contentLength: scrollNode.scrollHeight,
+        scroll: scrollNode.scrollTop,
+        scrollLength: scrollNode.clientHeight,
+      });
+    if (!isAtEnd) scrollToEndStable(true);
   };
 
   return {
@@ -638,7 +675,7 @@ export function useTimelineFollow(input: TimelineFollowInput) {
     onComposerPageScrollKeyDownStable,
     onComposerPageScrollKeyUpStable,
     onComposerPageScrollReleaseStable,
-    scrollToEnd: scrollToEndStable,
+    scrollToEnd: goToEnd,
     onTimelineAnchorReadyStable,
     onTimelineAnchorSizeChangedStable,
     onTimelineFooterGrowStable,

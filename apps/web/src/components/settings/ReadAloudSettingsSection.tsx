@@ -945,6 +945,20 @@ export function ReadAloudSettingsSection() {
             />
           )}
           <SettingsRow
+            title={gt`Read replies automatically`}
+            description={gt`Read each new reply in the open thread as soon as it is finished. Dictation pauses the reading.`}
+            control={
+              <Switch
+                aria-label={gt`Read replies automatically`}
+                checked={settings.automatic}
+                onCheckedChange={(automatic) =>
+                  // Changes no sound, so unlike the others it leaves a reading going.
+                  void updateClientSettings({ readAloud: { ...settings, automatic } })
+                }
+              />
+            }
+          />
+          <SettingsRow
             title={gt`Skip code blocks`}
             description={gt`Read the prose and inline identifiers without narrating fenced code blocks.`}
             control={

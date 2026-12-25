@@ -306,15 +306,24 @@ const selectLiveText = ({ preview }: VoiceInputSessionActivity) => preview;
 const LIVE_WORD_STEP_MS = 60;
 const LIVE_WORD_STEPS = 4;
 
-/** A heard word, faded in where it lands. One the model corrects later changes in place. */
-const LiveWord = memo(function LiveWord(props: { text: string; settled: boolean; delay: number }) {
+/**
+ * A heard word, faded in where it lands, or shown at once with a null `delay`. One the model
+ * corrects later changes in place.
+ */
+const LiveWord = memo(function LiveWord(props: {
+  text: string;
+  settled: boolean;
+  delay: number | null;
+}) {
   // Another delay would restart the fade, so the word keeps its first.
-  const [animationDelay] = useState(`${props.delay}ms`);
+  const [delay] = useState(props.delay);
   return (
     <span
-      style={{ animationDelay }}
+      data-voice-word="true"
+      style={delay === null ? undefined : { animationDelay: `${delay}ms` }}
       className={cn(
-        "animate-voice-word-in transition-colors duration-200 motion-reduce:animate-none motion-reduce:transition-none",
+        "transition-colors duration-200 motion-reduce:transition-none",
+        delay !== null && "animate-voice-word-in motion-reduce:animate-none",
         !props.settled && "text-muted-foreground",
       )}
     >
@@ -329,7 +338,12 @@ export function createLiveTranscriptSlot(): HTMLElement {
   slot.dataset.chatComposerLiveTranscript = "true";
   // The finished transcript lands in the editor, which screen readers follow.
   slot.ariaHidden = "true";
-  slot.className = "pointer-events-none data-after-word:before:content-['_']";
+  slot.className = cn(
+    "pointer-events-none data-after-word:not-data-inside-line:before:content-['_']",
+    // In front of other text the spaces come with a word, so a click there moves nothing.
+    "has-data-voice-word:data-after-word:before:content-['_']",
+    "has-data-voice-word:data-before-word:after:content-['_']",
+  );
   return slot;
 }
 
@@ -363,11 +377,26 @@ export function LiveTranscriptWords(props: {
     const bottom = editor.getBoundingClientRect().bottom - padding;
     editor.scrollTop += Math.max(0, end.getBoundingClientRect().bottom - bottom);
   }, [preview, slot]);
-  const words = preview ? [...(preview.committed + preview.tentative).matchAll(/\s*\S+/g)] : [];
-  const [heard, setHeard] = useState({ words: words.length, before: words.length });
+  const text = preview ? preview.committed + preview.tentative : "";
+  const words = [...text.matchAll(/\s*\S+/g)];
+  const count = words.length;
+  const [heard, setHeard] = useState({
+    text,
+    count,
+    before: count,
+    last: { text, count },
+    back: 0,
+  });
   // Adjusted during render, so new words mount knowing which of them came first.
-  if (heard.words !== words.length)
-    setHeard({ words: words.length, before: Math.min(heard.words, words.length) });
+  if (heard.text !== text)
+    setHeard({
+      text,
+      count,
+      before: Math.min(heard.count, count),
+      last: text ? { text, count } : heard.last,
+      // An editor that took the words and gives them back has shown them already.
+      back: !heard.text && text.startsWith(heard.last.text) ? heard.last.count : 0,
+    });
   return createPortal(
     <>
       {words.map((word, index) => (
@@ -376,12 +405,16 @@ export function LiveTranscriptWords(props: {
           key={index}
           text={index ? word[0] : word[0].trimStart()}
           settled={word.index + word[0].length <= (preview?.committed.length ?? 0)}
-          delay={Math.min(LIVE_WORD_STEPS, Math.max(0, index - heard.before)) * LIVE_WORD_STEP_MS}
+          delay={
+            index < heard.back
+              ? null
+              : Math.min(LIVE_WORD_STEPS, Math.max(0, index - heard.before)) * LIVE_WORD_STEP_MS
+          }
         />
       ))}
       {props.recording ? (
         // Where the next word lands.
-        <span className="ms-0.5 inline-block h-[1.1em] w-0.5 animate-status-pulse rounded-full bg-primary align-text-bottom motion-reduce:animate-none" />
+        <span className="ms-0.5 inline-block h-[1.1em] w-0.5 animate-status-pulse rounded-full bg-primary align-text-bottom in-data-inside-line:-mx-px motion-reduce:animate-none" />
       ) : null}
     </>,
     slot,

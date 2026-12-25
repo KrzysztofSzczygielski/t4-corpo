@@ -1,4 +1,5 @@
 export {
+  fitTranscript,
   VoiceInputController,
   resolveVoiceInputState,
   MICROPHONE_PERMISSION_ERROR,

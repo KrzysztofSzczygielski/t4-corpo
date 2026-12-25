@@ -4,6 +4,7 @@ import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { useAtomValue } from "@effect/atom-react";
 import { documentChipKindForFileName } from "~/pierre-icons";
 import { isProviderSkillUserInvocable } from "@t3tools/client-runtime/providerSkills";
+import { fitTranscript } from "@t3tools/client-runtime/voice-input";
 import { formatProviderSkillDisplayName } from "@t3tools/shared/inlineSkills";
 import {
   Extension,
@@ -172,6 +173,7 @@ import {
 } from "./composerContextPresentation";
 import type { AssistantCitationSourceAnchor } from "~/lib/assistantTextSelection";
 import { ComposerCodeBlockNodeView } from "./chat/ComposerCodeBlockNodeView";
+import { type ComposerDictation, lineAround } from "./chat/composerDictation";
 import {
   findAssistantCitationOccurrence,
   readStoredAssistantCitationComment,
@@ -233,6 +235,8 @@ export interface ComposerPromptEditorProps {
   workspaceUnavailable?: boolean;
   /** Drawn in the text at the caret without being part of it, such as words still being spoken. */
   caretSlot?: HTMLElement | null;
+  /** Makes the words in the slot text when the draft is edited while more are being said. */
+  dictation?: ComposerDictation | null;
   placeholder: string;
   /** Rendered after the placeholder text, such as a key hint. */
   placeholderSuffix?: ReactNode;
@@ -1096,21 +1100,24 @@ function chipSelectionDecorations({ doc, selection }: EditorState): DecorationSe
   return DecorationSet.create(doc, decorations);
 }
 
-/** `slot` at the caret, marked when a word put there would start with a space. */
+/** `slot` at the caret, marked with the spaces a word put there gets and with text that follows. */
 function caretSlotDecoration({ doc, selection }: EditorState, slot: HTMLElement): DecorationSet {
-  const { $to } = selection;
-  const line = $to.parent.textBetween(0, $to.parent.content.size, undefined, (node) =>
-    node.type.name === "hardBreak" ? "\n" : "\uFFFC",
-  );
-  const afterWord =
-    /[\p{L}\p{M}\p{N}\uFFFC.!?,:;)\]}'"”»…]$/u.test(line.slice(0, $to.parentOffset)) &&
-    !/^\S/.test(line.slice($to.parentOffset));
+  const [before, after] = lineAround(doc, selection.to);
+  const word = fitTranscript("a", before, after, "auto");
+  const marks = {
+    "data-after-word": word.startsWith(" "),
+    "data-before-word": word.endsWith(" "),
+    "data-inside-line": /^[^\S\n]*\S/.test(after),
+  };
   const place = () => {
-    slot.toggleAttribute("data-after-word", afterWord);
+    for (const [name, isSet] of Object.entries(marks)) slot.toggleAttribute(name, isSet);
     return slot;
   };
   return DecorationSet.create(doc, [
-    Decoration.widget($to.pos, place, { side: -1, key: `caret-slot-${afterWord}` }),
+    Decoration.widget(selection.to, place, {
+      side: -1,
+      key: `caret-slot-${Object.values(marks).join("-")}`,
+    }),
   ]);
 }
 
@@ -1391,6 +1398,7 @@ function ComposerPromptEditorTiptapInner(
     disabled,
     workspaceUnavailable = false,
     caretSlot = null,
+    dictation = null,
     placeholder,
     ariaLabel,
     suggestionListId,
@@ -2463,6 +2471,12 @@ function ComposerPromptEditorTiptapInner(
     });
   }, [editor, caretSlot]);
 
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- follows the editor's DOM events and transactions while words are said into its draft
+  useLayoutEffect(() => {
+    if (!editor || editor.isDestroyed || !dictation) return;
+    return dictation.attach(editor, () => isApplyingControlledUpdateRef.current);
+  }, [editor, dictation]);
+
   // KeepAlive threads stay mounted out of sight; save and close any open citation comment before
   // another thread takes the viewport so its portal popover does not float over the active thread.
   const closeCitationForHiddenThread = useEffectEvent((current: TiptapEditor) => {
@@ -2579,6 +2593,7 @@ function ComposerPromptEditorTiptapInner(
       },
       focusAt: (cursor) => focusAt(cursor),
       focusAtEnd: () => {
+        dictation?.touch();
         focusAt(
           literalText
             ? snapshotRef.current.value.length
@@ -2687,7 +2702,7 @@ function ComposerPromptEditorTiptapInner(
           : edgeRect.bottom - caretRect.bottom < threshold;
       },
     }),
-    [editor, focusAt, literalText, readSnapshot],
+    [dictation, editor, focusAt, literalText, readSnapshot],
   );
 
   const handleCopyCut = (event: React.ClipboardEvent, cut: boolean) => {

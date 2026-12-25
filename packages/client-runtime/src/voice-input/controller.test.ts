@@ -1,9 +1,11 @@
 import { beforeEach, describe, expect, it, vi } from "vite-plus/test";
 
 import {
+  fitTranscript,
   resetVoiceInputGlobalsForTests,
   resolveTranscriptCommit,
   resolveVoiceInputState,
+  textBeforeCaret,
   VoiceInputController,
   type VoiceDraftSnapshot,
   type VoiceInputControllerDependencies,
@@ -222,6 +224,19 @@ describe("environment voice input", () => {
   });
 });
 
+it.each([
+  ["Jadę do |domu", "Jadę do "],
+  ["Gotowe.\n- [ ] **Jadę** do |", "Jadę do "],
+  ["1. Popraw [plik.ts](t3-context:abc) i |", "Popraw plik.ts i "],
+  ["> ## Jadę|", "Jadę"],
+  ["Jadę\n|", ""],
+  ["|\nJadę", ""],
+])("reads the text in front of the caret in %j", (marked, expected) => {
+  const start = marked.indexOf("|");
+  const text = marked.replace("|", "");
+  expect(textBeforeCaret({ text, selection: { start, end: text.length } })).toBe(expected);
+});
+
 describe("resolveTranscriptCommit", () => {
   it.each([
     ["Hello", "world", "Hello world"],
@@ -285,6 +300,35 @@ describe("resolveTranscriptCommit", () => {
       });
     },
   );
+
+  it.each([
+    ["the word after it", "Jadę do | jutro.", "Tomasza.", "Jadę do Tomasza| jutro."],
+    ["the space after it", "Jadę do |jutro.", "Tomasza.", "Jadę do Tomasza |jutro."],
+    ["the end of its sentence", "Jadę do Tomka i|.", "Ani.", "Jadę do Tomka i Ani|."],
+    ["a name after it", "Jadę do | Krakowa.", "starego.", "Jadę do starego| Krakowa."],
+    ["a bracket before it", "Jadę (|jutro).", "Może.", "Jadę (Może |jutro)."],
+    ["the next sentence", "Jadę. | Potem wracam.", "Ania też.", "Jadę. Ania też.| Potem wracam."],
+    ["the next line", "Jadę do |\njutro", "Tomasza.", "Jadę do Tomasza.|\njutro"],
+    ["nothing", "Jadę do |", "Tomasza.", "Jadę do Tomasza.|"],
+    ["a selected word", "Jadę do [Tomka] jutro.", "Tomasza.", "Jadę do Tomasza| jutro."],
+    ["a word selected with its space", "Jadę do [Tomka ]jutro.", "Ani.", "Jadę do Ani| jutro."],
+  ])("fits words into a sentence in front of %s", (_case, marked, spoken, expected) => {
+    const text = marked.replace(/[|[\]]/g, "");
+    const start = marked.search(/[|[]/);
+    const end = marked.includes("]") ? marked.indexOf("]") - 1 : start;
+    const captured = draft({ text, selection: { start, end } });
+    const result = resolveTranscriptCommit(captured, captured, spoken, "pl");
+    const caret = expected.indexOf("|");
+    expect(result).toEqual({
+      kind: "commit",
+      text: expected.replace("|", ""),
+      selection: { start: caret, end: caret },
+    });
+    if (start === end)
+      expect(fitTranscript(spoken, text.slice(0, start), text.slice(start), "pl")).toBe(
+        expected.replace("|", "").slice(start, start + expected.length - 1 - text.length),
+      );
+  });
 
   it.each([
     [
@@ -482,6 +526,52 @@ describe("VoiceInputController", () => {
     expect(harness.commits[0]?.text).toBe("hello opening middle and final words");
     expect(transcribe).not.toHaveBeenCalled();
     expect(harness.deleted).toEqual(["file:///voice.m4a"]);
+  });
+
+  it("puts the last words where the selection is when they are moved", async () => {
+    const move = vi.fn();
+    const harness = createHarness({
+      getTranscriber: () => ({
+        prepare: async () => ({
+          ...preparedTranscription(),
+          streaming: { move, finish: async () => "new text" },
+        }),
+      }),
+    });
+    expect(harness.controller.canMove).toBe(false);
+    expect(harness.controller.move()).toBe(false);
+    await harness.controller.start();
+    expect(harness.controller.canMove).toBe(true);
+    // The first words became text, and the next ones are said before the last of them.
+    harness.setDraft(draft({ text: "hello first words", selection: { start: 12, end: 12 } }));
+    expect(harness.controller.move()).toBe(true);
+    // A correction to words elsewhere keeps the place.
+    harness.setDraft(draft({ text: "Hello, first words.", selection: { start: 13, end: 13 } }));
+    harness.controller.rebaseDraft();
+    await harness.controller.stop();
+    expect(move.mock.calls).toEqual([["hello first "]]);
+    expect(harness.commits).toEqual([
+      { text: "Hello, first new text words.", selection: { start: 22, end: 22 } },
+    ]);
+    expect(harness.controller.move()).toBe(false);
+  });
+
+  it("leaves the last words to an editor that takes them", async () => {
+    const taken: string[] = [];
+    const onDraftCommitted = vi.fn();
+    const harness = createHarness({
+      getTranscriber: () => ({
+        prepare: async () => preparedStreamingTranscription(async () => ""),
+      }),
+      takeTranscript: (transcript) => taken.push(transcript) > 0,
+      onDraftCommitted,
+    });
+    await harness.controller.start();
+    await harness.controller.stop();
+    expect(taken).toEqual([""]);
+    expect(harness.commits).toEqual([]);
+    expect(onDraftCommitted).toHaveBeenCalledOnce();
+    expect(harness.controller.currentState.phase).toBe("idle");
   });
 
   it("stops recording after a live inference failure and preserves the draft for retry", async () => {

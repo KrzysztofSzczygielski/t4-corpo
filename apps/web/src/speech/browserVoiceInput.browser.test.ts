@@ -8,6 +8,7 @@ import {
 import { decodeSpeechPcmRequest } from "@t3tools/shared/speech";
 import { expect, it, vi } from "vite-plus/test";
 
+import { fakeMicrophone } from "../../test/fakeMicrophone";
 import { stubGlobal } from "../../test/render";
 import { createBrowserPcmCapture } from "./browserPcmCapture";
 import { createBrowserVoiceInputPlatform } from "./browserVoiceInput";
@@ -23,56 +24,6 @@ vi.mock("../connection/runtime", async () => {
     ),
   };
 });
-
-function capture() {
-  let receive: ((event: { data: Float32Array | "stopped" }) => void) | undefined;
-  const stopTrack = vi.fn();
-  const resources = new DisposableStack();
-  resources.use(
-    stubGlobal(
-      "AudioContext",
-      class {
-        audioWorklet = { addModule: async () => {} };
-        createMediaStreamSource() {
-          return { connect() {} };
-        }
-        resume = async () => {};
-        close = async () => {};
-      },
-    ),
-  );
-  resources.use(
-    stubGlobal(
-      "AudioWorkletNode",
-      class {
-        port = {
-          set onmessage(handler: typeof receive) {
-            receive = handler;
-          },
-          postMessage(message: string) {
-            if (message === "stop") receive?.({ data: "stopped" });
-          },
-          close() {},
-        };
-        connect() {}
-        disconnect() {}
-      },
-    ),
-  );
-  const media = {
-    getTracks: () => [{ stop: stopTrack, addEventListener() {} }],
-  } as unknown as MediaStream;
-  const getUserMedia = resources.use(
-    vi.spyOn(navigator.mediaDevices, "getUserMedia").mockResolvedValue(media),
-  );
-  return {
-    feed: (data: Float32Array) => receive?.({ data }),
-    stopTrack,
-    media,
-    getUserMedia,
-    [Symbol.dispose]: () => resources.dispose(),
-  };
-}
 
 const target = new BearerConnectionTarget({
   environmentId: EnvironmentId.make("remote-transcription"),
@@ -105,7 +56,7 @@ const status = {
 } satisfies EnvironmentSpeechStatus;
 
 it("retains all PCM until stop, retries batch audio, and captures preferences before status resolves", async () => {
-  using microphone = capture();
+  using microphone = fakeMicrophone();
   let streaming = false;
   let options = { ...DEFAULT_SPEECH_TRANSCRIPTION_OPTIONS, speechLanguage: "fr" };
   const requests: Array<{ pcm: Uint8Array; options: typeof options }> = [];
@@ -201,7 +152,7 @@ it("retains all PCM until stop, retries batch audio, and captures preferences be
 });
 
 it("streams the opening audio in order when the destination becomes ready during capture", async () => {
-  using microphone = capture();
+  using microphone = fakeMicrophone();
   const feed = vi.fn();
   const finish = vi.fn(async () => "hello");
   const ready = Promise.withResolvers<void>();
@@ -247,7 +198,7 @@ it.each([
 ])(
   "selects the destination model's processing path and streams only once audio flows: %j",
   async ({ native, enabled, buffered, live }) => {
-    using microphone = capture();
+    using microphone = fakeMicrophone();
     const prompt = Promise.withResolvers<MediaStream>();
     microphone.getUserMedia.mockReturnValueOnce(prompt.promise);
     const onStatus = vi.fn();
@@ -301,7 +252,7 @@ it.each([
     await vi.waitFor(() => expect(onStatus).toHaveBeenCalledOnce());
     // An unanswered microphone prompt can outlast the environment's 15 second idle timeout.
     expect(sockets).toEqual([]);
-    prompt.resolve(microphone.media);
+    prompt.resolve(microphone.open());
     await preparing;
     platform.recorder.record();
     await vi.waitFor(() => expect(transcription.locale).toBe(native && enabled ? "fr" : "en"));

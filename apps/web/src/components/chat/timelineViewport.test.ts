@@ -2,6 +2,7 @@ import { describe, expect, it } from "vite-plus/test";
 
 import {
   FOLLOWING,
+  navigationLeavesReading,
   navigationReleasesFollow,
   nextListOpening,
   transitionTimelineFollow,
@@ -72,5 +73,19 @@ describe("navigationReleasesFollow", () => {
     expect(
       navigationReleasesFollow({ source: "pointer", onScrollbar: true }, viewport(true, false)),
     ).toBe(true);
+  });
+});
+
+describe("navigationLeavesReading", () => {
+  it("counts what the user does to move the view, not a click on a row or the reading itself", () => {
+    expect(navigationLeavesReading({ source: "wheel", direction: "down" })).toBe(true);
+    expect(navigationLeavesReading({ source: "command", releasesFollow: true })).toBe(true);
+    expect(navigationLeavesReading({ source: "pointer", onScrollbar: true })).toBe(true);
+    expect(navigationLeavesReading({ source: "pointer", onScrollbar: false })).toBe(false);
+    expect(
+      navigationLeavesReading({ source: "command", releasesFollow: true, reading: true }),
+    ).toBe(false);
+    // The list also follows its end again by itself, such as for a composer that grows.
+    expect(navigationLeavesReading({ source: "command", releasesFollow: false })).toBe(false);
   });
 });

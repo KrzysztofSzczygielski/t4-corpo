@@ -4,6 +4,7 @@ import { useGT } from "gt-react";
 import {
   ArrowDownIcon,
   ArrowUpIcon,
+  BotMessageSquareIcon,
   HighlighterIcon,
   MinusIcon,
   PauseIcon,
@@ -97,6 +98,17 @@ export function ReadAloudBar() {
             <div className="flex w-12 items-center">
               <VoiceWaveform level={paused ? 0 : level} />
             </div>
+            <BarButton
+              label={gt`Read replies automatically`}
+              pressed={settings.automatic}
+              onClick={() =>
+                void updateClientSettings({
+                  readAloud: { ...settings, automatic: !settings.automatic },
+                })
+              }
+            >
+              <BotMessageSquareIcon />
+            </BarButton>
             {settings.provider === "system" ? null : <HighlightTiming />}
             {/* As wide as the widest speed, so picking one never moves the waveform. */}
             <div className="flex w-18 justify-end">
@@ -191,6 +203,8 @@ function HighlightTiming() {
 
 function BarButton(props: {
   readonly label: string;
+  /** For a button that turns something on and off. */
+  readonly pressed?: boolean;
   readonly onClick: () => void;
   readonly children: React.ReactNode;
 }) {
@@ -201,8 +215,9 @@ function BarButton(props: {
           <Button
             type="button"
             size="icon-xs"
-            variant="ghost"
+            variant={props.pressed ? "secondary" : "ghost"}
             aria-label={props.label}
+            aria-pressed={props.pressed}
             onClick={props.onClick}
           >
             {props.children}

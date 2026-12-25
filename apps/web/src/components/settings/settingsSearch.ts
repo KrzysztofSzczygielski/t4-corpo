@@ -722,6 +722,12 @@ const SETTINGS_SEARCH_ITEMS = [
     searchTerms: [msg("mic input audio device order priority preferred")],
   },
   {
+    id: "voice-microphone-ready",
+    title: msg("Keep the microphone ready"),
+    to: "/settings/voice",
+    searchTerms: [msg("mic open instant dictation first word start delay")],
+  },
+  {
     id: "dictation-shortcut-mode",
     title: msg("Dictation shortcut"),
     to: "/settings/voice",

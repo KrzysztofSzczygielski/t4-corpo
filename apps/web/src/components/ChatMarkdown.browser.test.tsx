@@ -2,7 +2,7 @@ import { DEFAULT_READ_ALOUD_SETTINGS, EnvironmentId, ThreadId } from "@t3tools/c
 import { splitMarkdown } from "@t3tools/shared/markdownChunks";
 import { readAloudText } from "@t3tools/shared/read-aloud";
 import { AsyncResult } from "effect/reactivity";
-import { type ReactElement } from "react";
+import { createRef, type ReactElement } from "react";
 import { createPortal } from "react-dom";
 import { describe, expect, it, onTestFinished, vi } from "vite-plus/test";
 import { userEvent } from "vite-plus/test/browser";
@@ -183,6 +183,7 @@ vi.mock(import("../hooks/useSettings"), async (original) => {
 // Read aloud speaks through a playback that reports the words the test names.
 const readAloudWords = vi.hoisted(() => ({
   emit: (_word: { start: number; end: number } | null) => {},
+  finish: () => {},
 }));
 // Words for formulas, as Speech Rule Engine says them, when a test renders math.
 const readAloudMath = vi.hoisted(() => ({
@@ -195,6 +196,7 @@ vi.mock(import("../speech/readAloud"), async () => {
     readAloudController: createReadAloudController(
       async () => {
         const finished = Promise.withResolvers<void>();
+        readAloudWords.finish = finished.resolve;
         return {
           play: async () => {},
           pause: () => {},
@@ -223,6 +225,8 @@ import {
 import { readAloudController } from "../speech/readAloud";
 import {
   jumpReadAloudOnClick,
+  leaveReadAloud,
+  lendReadAloudView,
   readAloudHighlightRoot,
   readAloudSourceAt,
 } from "../speech/readAloudHighlight";
@@ -501,6 +505,52 @@ it("keeps the word being read above the composer that floats over the thread", a
   }
   readAloudController.stop();
   await reading;
+});
+
+it.each([
+  ["goes to the end after a reply read out", "finish", false, true],
+  ["stays where a reading was stopped", "stop", false, false],
+  ["stays where the user looks when the reply is read out", "finish", true, false],
+] as const)("%s", async (_what, how, looksAway, goes) => {
+  const markdown = "First words.\n\nLast words.";
+  const timeline = createRef<HTMLDivElement>();
+  await using _screen = await render(
+    <div ref={timeline} className="messages-timeline-scroll">
+      <div ref={readAloudHighlightRoot("reply")}>
+        <ChatMarkdown cwd={undefined} text={markdown} />
+      </div>
+    </div>,
+  );
+  let isFollowed = true;
+  const returnToEnd = vi.fn<(goes: boolean) => void>();
+  onTestFinished(
+    lendReadAloudView(timeline.current!, {
+      isFollowed: () => isFollowed,
+      leave: () => {
+        isFollowed = false;
+        return returnToEnd;
+      },
+    }),
+  );
+  const reading = readAloudController.start("reply", markdown, {
+    ...DEFAULT_READ_ALOUD_SETTINGS,
+    provider: "system",
+  });
+  await vi.waitFor(() => expect(readAloudController.getSnapshot().status).toBe("playing"));
+  expect(isFollowed).toBe(true);
+  await act(() => readAloudWords.emit({ start: 0, end: 5 }));
+  expect(isFollowed).toBe(false);
+
+  // A pause gives the end back in place, such as for a composer that grows meanwhile.
+  await act(() => readAloudController.pause());
+  expect(returnToEnd).toHaveBeenLastCalledWith(false);
+  await act(() => readAloudController.resume());
+
+  if (looksAway) leaveReadAloud(timeline.current!);
+  await act(() => (how === "stop" ? readAloudController.stop() : readAloudWords.finish()));
+  await reading;
+  await vi.waitFor(() => expect(returnToEnd).toHaveBeenCalledTimes(2));
+  expect(returnToEnd).toHaveBeenLastCalledWith(goes);
 });
 
 it("tints a block formula while its words are spoken", async () => {

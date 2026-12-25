@@ -63,7 +63,33 @@ export type VoiceRecordingContext = {
   readonly partialText: boolean;
 };
 
+/** What an editor does with the words of a recording before all of them are said. */
+export type DictatedWords = {
+  /** Takes the words heard so far, for the editor to make text. Null when it cannot have them. */
+  readonly hold: () => {
+    readonly passage: number;
+    readonly text: string;
+    readonly locale: string;
+  } | null;
+  /** Ends a hold. Unless nothing changed, the next words go where the draft's selection is now. */
+  readonly release: (changed: boolean) => void;
+  /** The editor changed the text around the place of the next words. */
+  readonly rebase: () => void;
+};
+
+/** An editor whose draft can be changed anywhere while words are still being said into it. */
+export type DictatedWordsEditor = {
+  readonly connect: (words: DictatedWords) => void;
+  /** The first words for a place arrived. Like typed ones, they replace what is selected. */
+  readonly begin: () => void;
+  /** The finished words of a passage that a hold took. */
+  readonly settle: (passage: number, text: string) => void;
+  /** The recording ends, so nothing can wait for the pointer. `more` words may follow at the caret. */
+  readonly flush: (more: boolean) => void;
+};
+
 export type VoiceInputTarget = {
+  readonly words?: DictatedWordsEditor | undefined;
   readonly attachRecording?: VoiceRecordingHandler | null;
   readonly ownerKey: string;
   /** Names the draft in the indicator shown while its editor is off screen. */
@@ -104,6 +130,8 @@ type SessionKey = {
 };
 
 const SILENT_ACTIVITY: VoiceInputSessionActivity = { level: 0, levels: 0, preview: null };
+const textOf = (preview: SpeechStreamText | null) =>
+  preview ? preview.committed + preview.tentative : "";
 /** More levels than any meter draws at once, newest last. */
 const VOICE_LEVEL_HISTORY = 512;
 export const SILENT_LEVEL_HISTORY: Float32Array = new Float32Array(VOICE_LEVEL_HISTORY);
@@ -147,6 +175,13 @@ export class VoiceInputSession {
   private readonly activityListeners = new Set<() => void>();
   private readonly levelListeners = new Set<() => void>();
   private disposed = false;
+  // While an editor holds the words it took, newer ones wait in `preview` instead of being shown.
+  private preview: SpeechStreamText | null = null;
+  private held = false;
+  // Counted over all recordings: passages an editor took, and those it was given the end of.
+  private passages = 0;
+  private settled = 0;
+  private tookWords = false;
   private onSpeechStatus: ((status: EnvironmentSpeechStatus) => void) | undefined;
 
   constructor(key: SessionKey) {
@@ -216,8 +251,13 @@ export class VoiceInputSession {
           prepared: key.prepared,
           cloudProvider: key.cloudProvider,
           cloudModel: key.cloudModel,
+          getPlace: () => this.controller.rebaseDraft(),
           onText: (preview) => {
-            if (!this.disposed) this.publishActivity({ ...this.activity, preview });
+            if (!this.disposed) this.hear(preview);
+          },
+          onPassage: (text) => {
+            this.tookWords ||= text.trim() !== "";
+            this.target?.words?.settle(this.settled++, text);
           },
         })
       : createAppleSpeechVoiceInputPlatform(platformInput);
@@ -282,6 +322,18 @@ export class VoiceInputSession {
           description: detail ? `${detail} ${added}` : added,
         });
       },
+      takeTranscript: (transcript) => {
+        const { target, held } = this;
+        if (!target?.words) return false;
+        const hasWords = transcript.trim() !== "";
+        if (held) target.words.settle(this.passages, transcript);
+        target.words.flush(hasWords && !held);
+        if (hasWords ? !held : !this.tookWords) return false;
+        const draft = target.readDraft();
+        if (draft && this.pendingSubmission?.ownerKey === target.ownerKey)
+          this.pendingSubmission.text = draft.text;
+        return true;
+      },
       waitForDraft: (signal) => {
         const target = this.target;
         const waiting = this.pendingSubmission && target?.waitForSubmission?.(signal);
@@ -312,11 +364,13 @@ export class VoiceInputSession {
           recordingStartedAt,
           sendPending: voiceInputBlocksSubmission(state) && this.pendingSubmission !== null,
         });
-        if (this.target?.attachRecording) {
-          for (const listener of registryListeners) listener();
-        }
+        for (const listener of registryListeners) listener();
         if (state.phase !== "recording" && state.phase !== "transcribing")
           this.publishActivity(SILENT_ACTIVITY);
+        if (!voiceInputBlocksSubmission(state)) {
+          this.preview = null;
+          this.held = false;
+        }
         if (state.phase === "error") {
           this.pendingSubmission = null;
           return;
@@ -377,6 +431,9 @@ export class VoiceInputSession {
     this.levelHistory.fill(0);
     for (const listener of this.levelListeners) listener();
     this.publishActivity(SILENT_ACTIVITY);
+    this.settled = this.passages;
+    this.tookWords = false;
+    this.connect(target);
     const draftHadText = (target.readDraft()?.text.trim().length ?? 0) > 0;
     this.publish({ ...this.snapshot, target, draftHadText });
     return this.controller.start();
@@ -386,6 +443,7 @@ export class VoiceInputSession {
   adopt(target: VoiceInputTarget): void {
     if (this.disposed || this.target?.ownerKey !== target.ownerKey) return;
     this.target = target;
+    this.connect(target);
     this.publish({ ...this.snapshot, target });
   }
 
@@ -433,6 +491,53 @@ export class VoiceInputSession {
     this.controller.dispose();
     this.listeners.clear();
     this.activityListeners.clear();
+  }
+
+  private connect({ ownerKey, words }: VoiceInputTarget): void {
+    words?.connect({
+      hold: () => this.hold(ownerKey),
+      release: (changed) => this.release(changed),
+      rebase: () => void this.controller.rebaseDraft(),
+    });
+  }
+
+  private hear(preview: SpeechStreamText | null): void {
+    this.preview = preview;
+    if (this.held) return;
+    if (!textOf(this.activity.preview).trim() && textOf(preview).trim())
+      this.target?.words?.begin();
+    this.publishActivity({
+      ...this.activity,
+      preview: preview && this.controller.fitLiveText(preview),
+    });
+  }
+
+  private hold(ownerKey: string): ReturnType<DictatedWords["hold"]> {
+    const { phase } = this.controller.currentState;
+    if (
+      this.held ||
+      this.target?.ownerKey !== ownerKey ||
+      !this.controller.canMove ||
+      (phase !== "recording" && phase !== "transcribing")
+    )
+      return null;
+    this.held = true;
+    const text = textOf(this.activity.preview);
+    this.tookWords ||= text.trim() !== "";
+    this.publishActivity({ ...this.activity, preview: null });
+    return { passage: this.passages, text, locale: this.controller.locale };
+  }
+
+  private release(changed: boolean): void {
+    if (!this.held) return;
+    if (changed) {
+      // Once the recording has ended, its last words belong to those the editor took.
+      if (!this.controller.move()) return;
+      this.passages += 1;
+      this.preview = null;
+    }
+    this.held = false;
+    this.hear(this.preview);
   }
 
   private publish(snapshot: VoiceInputSessionSnapshot): void {
@@ -507,6 +612,11 @@ function retainVoiceInputSession(key: SessionKey): () => void {
     session.dispose();
     for (const listener of registryListeners) listener();
   };
+}
+
+/** Tells whether something is dictated anywhere in the app, each time that may have changed. */
+export function followVoiceInput(listener: (active: boolean) => void): () => void {
+  return subscribeRegistry(() => listener(hasActiveVoiceInputMatching(() => true)));
 }
 
 function subscribeRegistry(listener: () => void): () => void {

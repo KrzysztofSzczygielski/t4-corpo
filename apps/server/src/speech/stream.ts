@@ -61,9 +61,11 @@ export const runSpeechSocket = Effect.fn("speech.runSocket")(function* (
           return;
         }
         if (!stream) return yield* fail("Start speech transcription before finishing.");
-        const text = yield* stream.finish;
+        // Answered with the audio after it, which tells when the words before it have ended.
+        if (command.type === "move") return yield* stream.move(command.before);
+        const last = yield* stream.finish;
         ended = true;
-        yield* send({ type: "finished", text });
+        yield* send({ type: "finished", ...last });
         yield* writer.write(new Socket.CloseEvent(1000));
       } else {
         if (data.byteLength > SPEECH_STREAM_MAX_CHUNK_BYTES)

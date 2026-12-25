@@ -8,6 +8,8 @@ export type VoiceTranscriptionOptions = {
 };
 
 export type VoiceStreamingSession = {
+  /** The words said from now on go after `before`; missing where they cannot be told apart. */
+  readonly move?: ((before: string) => void) | undefined;
   readonly finish: (options: VoiceTranscriptionOptions) => Promise<string>;
 };
 

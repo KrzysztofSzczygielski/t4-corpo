@@ -12,8 +12,12 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   private chunk = new Float32Array(1_600);
   private monoScratch = new Float32Array(128);
   private length = 0;
-  private recording = false;
-  private flushed = false;
+  private listening = false;
+  // Some microphones, such as one behind a remote desktop, give only zeros while they open.
+  private live = false;
+  /** Heard before the recording began, which it starts with. Null once it has begun. */
+  private early: Float32Array<ArrayBuffer>[] | null = [];
+  private stopped = false;
   private levelSamples = 0;
   private levelEnergy = 0;
   private level = 0;
@@ -27,14 +31,20 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
     super();
     this.meterOnly = options?.processorOptions?.meterOnly === true;
     this.port.onmessage = ({ data }) => {
-      if (data === "start") this.recording = true;
+      if (data === "listen") this.listening = true;
+      if (data === "start") {
+        this.listening = true;
+        this.live = true;
+        const early = this.early ?? [];
+        this.early = null;
+        for (const pcm of early) this.port.postMessage(pcm, [pcm.buffer]);
+      }
       if (data === "stop") {
-        this.recording = false;
-        if (!this.meterOnly && !this.flushed) {
+        if (!this.meterOnly && !this.stopped) {
           const tail = this.resampler.flush();
           if (tail.length > 0) this.append(tail, tail.length);
         }
-        this.flushed = true;
+        this.stopped = true;
         if (this.length) this.publish();
         // oxlint-disable-next-line unicorn/require-post-message-target-origin -- AudioWorklet MessagePorts do not accept a target origin
         this.port.postMessage("stopped");
@@ -44,8 +54,9 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
 
   private publish() {
     const pcm = this.chunk.slice(0, this.length);
-    this.port.postMessage(pcm, [pcm.buffer]);
     this.length = 0;
+    if (this.early) this.early.push(pcm);
+    else this.port.postMessage(pcm, [pcm.buffer]);
   }
 
   private append(pcm: Float32Array, count: number) {
@@ -61,10 +72,16 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs: Float32Array[][]): boolean {
-    if (!this.recording) return true;
+    if (this.stopped) return false;
+    if (!this.listening) return true;
     const channels = inputs[0];
     const firstChannel = channels?.[0];
     if (!firstChannel) return true;
+    if (!this.live) {
+      if (firstChannel.every((sample) => sample === 0)) return true;
+      this.live = true;
+      this.port.postMessage("live", []);
+    }
     const frames = firstChannel.length;
     let mono: Float32Array;
     if (channels.length === 1) {
@@ -90,7 +107,7 @@ class PcmCaptureProcessor extends AudioWorkletProcessor {
         const timeConstant = target > this.level ? 0.075 : 0.2;
         const decay = Math.exp(-this.levelSamples / sampleRate / timeConstant);
         this.level = target + (this.level - target) * decay;
-        this.port.postMessage(this.level, []);
+        if (!this.early) this.port.postMessage(this.level, []);
         this.levelEnergy = 0;
         this.levelSamples = 0;
       }

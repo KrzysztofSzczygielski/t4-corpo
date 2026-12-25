@@ -48,6 +48,16 @@ it("shows heard words in the draft, in its own type, and keeps the newest in vie
 
   await screen.rerender(view(" Hello world and six more words after it"));
   expect(delays()).toEqual(["0s", "0s", "0s", "0.06s", "0.12s", "0.18s", "0.24s", "0.24s"]);
+  // Words the editor took for a moment and gave back have been shown already.
+  const animations = () =>
+    [...slot.children].slice(0, -1).map((word) => getComputedStyle(word).animationName);
+  await screen.rerender(view(""));
+  await screen.rerender(view(" Hello world and six more words after it now"));
+  expect(animations()).toEqual([...Array(8).fill("none"), "voice-word-in"]);
+  await screen.rerender(view(""));
+  await screen.rerender(view(" Elsewhere"));
+  expect(animations()).toEqual(["voice-word-in"]);
+
   await screen.rerender(view(" word".repeat(600)));
   expect(editor.scrollTop).toBeGreaterThan(0);
   expect(slot.lastElementChild!.getBoundingClientRect().bottom).toBeLessThanOrEqual(
