@@ -65,6 +65,8 @@ public sealed class UserActivityMonitor : IUserActivityMonitoring, IDisposable
     public Action? OnEscape { get; set; }
     public Action? OnDoubleEscape { get; set; }
     public Action<PointD>? OnPointerMoved { get; set; }
+    /// <summary>A button (with its place), the wheel or a key in another program's window. Which key it was is not passed on.</summary>
+    public Action<UserInputKind, PointD>? OnActed { get; set; }
 
     public void Start()
     {
@@ -93,6 +95,7 @@ public sealed class UserActivityMonitor : IUserActivityMonitoring, IDisposable
         if (present) Volatile.Write(ref lastInput, Environment.TickCount64);
         bool pointer = e.Kind == UserInputKind.Move && e.Seconds - lastPointer >= PointerInterval;
         if (pointer) lastPointer = e.Seconds;
+        if (!e.ToOwnWindow && e.Kind is UserInputKind.Button or UserInputKind.Wheel or UserInputKind.KeyDown && OnActed is { } acted) Post(() => acted(e.Kind, e.Point));
         if (signal != 0 || pointer) Post(() => Deliver(signal, pointer ? e.Point : null));
     }
 

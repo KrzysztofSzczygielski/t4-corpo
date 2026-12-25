@@ -18,7 +18,7 @@ internal sealed record WalkedElement(UIElementInfo Info, UiNode Node);
 internal sealed class ElementWalk(RectD display, RectD screens, Func<bool> outOfTime)
 {
     private const int MaxDepth = 60, MaxVisits = 4000, MaxElements = 220, MaxTexts = 80, MaxMenuItems = 150, MaxLayerElements = 120, MaxDialogTexts = 40, MaxLabelDistance = 3, MaxTimeouts = 3;
-    private const double LineTolerance = 8;
+    private const double LineTolerance = 8, PanelHeight = 100;
 
     private sealed record Item(UiNode Node, int Depth, RectD Clip, string ParentLabel, Candidate? Owner, int OwnerDistance, bool InMenu, bool InMenuBar, ElementLayer? Layer, DialogText? Dialog, RootKind? Root);
     private sealed class DialogText { public string? Title; public readonly List<string> Texts = []; }
@@ -72,6 +72,8 @@ internal sealed class ElementWalk(RectD display, RectD screens, Func<bool> outOf
         // Many toolkits call their menu bar a menu; an open menu stands upright.
         if (role == "AXMenu" && !item.InMenu && node.Frame.Width > 4 * node.Frame.Height) role = "AXMenuBar";
         if (role == "AXMenuItem" && item.InMenuBar) role = "AXMenuBarItem";
+        // Chromium calls a clickable or focusable area a button, though it may hold a whole list of them.
+        if (role == "AXButton" && node.UsableFrame is { Height: > PanelHeight } && HoldsControls(node)) role = "AXGroup";
 
         // What lies outside its viewport is scrolled away. Containers without a size are still walked.
         RectD? visible = null;
@@ -154,6 +156,27 @@ internal sealed class ElementWalk(RectD display, RectD screens, Func<bool> outOf
         bool menuBar = role == "AXMenuBar" || (item.InMenuBar && role is not "AXMenuBarItem" and not "AXMenu");
         foreach (var child in children)
             Enqueue(new(child, item.Depth + 1, clip, label.Length > 0 ? label : item.ParentLabel, next, distance, inMenu, menuBar, layer, dialog, null));
+    }
+
+    /// <summary>At least two controls inside, at most eight levels down.</summary>
+    private bool HoldsControls(UiNode node)
+    {
+        int left = 300, controls = 0;
+        IReadOnlyList<UiNode> level = [node];
+        for (int depth = 0; depth < 8 && level.Count > 0; depth++)
+        {
+            var next = new List<UiNode>();
+            foreach (var parent in level)
+                try { next.AddRange(parent.Children()); }
+                catch (UiaTimeoutException) { timeouts++; return false; }
+            foreach (var child in next)
+            {
+                if (--left < 0) return false;
+                if ((child.Role == "AXRow" || Roles.IsInteractive(child.Role, child.Subrole)) && ++controls >= 2) return true;
+            }
+            level = next;
+        }
+        return false;
     }
 
     /// <summary>The first text of an unlabeled control, at most two levels down.</summary>

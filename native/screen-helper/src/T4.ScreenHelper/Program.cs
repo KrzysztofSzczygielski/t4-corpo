@@ -9,6 +9,7 @@ using Hyperglide.Backends;
 using Hyperglide.Bar;
 using Hyperglide.Core;
 using Hyperglide.Platform;
+using Native = Hyperglide.Bar.Native;
 namespace T4.ScreenHelper;
 
 /// <param name="Mode">"show" only draws; "do" also clicks and types.</param>
@@ -22,8 +23,8 @@ internal sealed record Reply(string Status, string Answer, string? Window, int I
 [JsonSerializable(typeof(Request)), JsonSerializable(typeof(Reply))]
 internal sealed partial class Wire : JsonSerializerContext;
 
-/// <summary>One task per process: a request on standard input, a reply line on standard output. Drawings stay for a while after the
-/// reply; T4 Corpo ends the process sooner when the next task starts.</summary>
+/// <summary>One task per process: a request on standard input, a reply line on standard output. After the reply it guides the user from
+/// step to step for as long as they follow; T4 Corpo ends the process sooner when the next task starts.</summary>
 internal static class Program
 {
     private static readonly TimeSpan TaskLimit = TimeSpan.FromSeconds(150), DrawingsStay = TimeSpan.FromSeconds(90);
@@ -58,7 +59,7 @@ internal sealed class Job(Request request) : IAgentUI
 
 
         # This task
-        You explain by drawing. Only `arrow`, `box`, `circle`, `highlight`, `note`, `draw`, `clear`, `say`, `look` and `done` work; you can't click, type or open anything. Mark every control the user needs, in the order they use them, each with a caption of 1–5 words. If a step is behind a menu or on another page, mark the control that leads there and tell the rest with `say`. End with one `say` that sums up the steps, then `done`. Write in the language of the task.
+        You explain by drawing. Only `arrow`, `box`, `circle`, `highlight`, `note`, `draw`, `clear`, `say`, `look` and `done` work; you can't click, type or open anything. Mark every control the user needs, in the order they use them, each with a caption of 1–5 words. If a step is behind a menu or on another page, mark only the control that leads there: when the user has clicked it you get the new screen and mark the next one. Never mark a control you can't see. Call controls by the name they have on screen, untranslated. Write nothing outside the actions. End with one `say` of at most two sentences: what to click now and where it leads, then `done`. Write in the language of the task.
         """;
     private const string DoRules = """
 
@@ -83,6 +84,15 @@ internal sealed class Job(Request request) : IAgentUI
             answer(Make("stuck", error ?? $"Could not bring {request.App ?? "another window"} to the front.", 0));
             return;
         }
+        using var activity = new UserActivityMonitor();
+        var panel = showOnly ? new GuidePanel() : null;
+        bool stopped = false, dismissed = false, busy = false;
+        if (panel is not null)
+        {
+            panel.CloseClicked += () => dismissed = true;
+            panel.Busy(Words.Looking);
+            panel.Present(Native.WindowRect(Native.GetForegroundWindow()).Center, []);
+        }
         await Task.Delay(300);
         await SettleAsync(perception);
         var window = ForegroundTracker.FrontApp?.Name;
@@ -96,25 +106,30 @@ internal sealed class Job(Request request) : IAgentUI
         using var overlay = new Overlay(settings, new StudioMode(settings));
         var executor = new Limited(new ActionExecutor(perception, overlay, settings, tracker), showOnly);
         var agent = new AgentController(session, perception, executor, this, () => frozen, _ => launch) { LocateCli = _ => Task.FromResult(true) };
-        using var activity = new UserActivityMonitor();
-        bool stopped = false, dismissed = false, busy = false;
         activity.OnDoubleEscape = () => { dismissed = true; if (agent.Phase.IsBusy) { stopped = true; agent.Stop(); } };
         // Drawing needs no quiet mouse; clicking does.
         activity.OnUserTakeover = () => { if (!showOnly && agent.Phase.IsBusy) { stopped = true; agent.Stop(); } };
         activity.Start();
         agent.OnPhaseChange = p => { busy |= p.IsBusy; activity.AgentActive = p.IsBusy; };
-        var clock = Stopwatch.StartNew();
-        try
+        // True when it ran out of time.
+        async Task<bool> TurnAsync(string instruction)
         {
-            perception.NoteTaskStarted();
-            agent.Submit(request.Task, InputSource.Typed);
+            var clock = Stopwatch.StartNew();
+            busy = false;
+            agent.Submit(instruction, InputSource.Typed);
             while (clock.Elapsed < limit)
             {
                 await Task.Delay(40);
-                if (!agent.Phase.IsBusy && (busy || agent.Phase.Kind == AgentPhaseKind.Error)) break;
+                if (dismissed && agent.Phase.IsBusy) { stopped = true; agent.Stop(); }
+                if (!agent.Phase.IsBusy && (busy || agent.Phase.Kind == AgentPhaseKind.Error)) return false;
             }
-            bool late = agent.Phase.IsBusy;
-            if (late) agent.Stop();
+            agent.Stop();
+            return true;
+        }
+        try
+        {
+            perception.NoteTaskStarted();
+            bool late = await TurnAsync(request.Task);
             var text = string.Join("\n", said);
             answer((late, stopped, declined, agent.Phase) switch
             {
@@ -124,13 +139,17 @@ internal sealed class Job(Request request) : IAgentUI
                 (_, _, _, { Kind: AgentPhaseKind.Error, Message: var message }) => Make("stuck", message ?? error ?? "It failed.", executor.Performed, window),
                 _ => Make("done", text, executor.Performed, window),
             });
+            if (panel is null || late || dismissed || !overlay.HasAnnotations) return;
+            var guide = new Guide(perception, overlay, activity, panel, IsCaller, () => dismissed, async () =>
+            {
+                said.Clear();
+                error = null;
+                bool ranOut = await TurnAsync($"The user followed your drawing and the screen has changed. The task is still: {request.Task}\nMark the control they need next, then one short `say` for this step only, in the language of the task, then `done`. When the very setting they asked about is on screen, mark that. If nothing is left to do, draw nothing and `say` in a few words that it is done.");
+                return ranOut || agent.Phase.Kind == AgentPhaseKind.Error ? null : said.LastOrDefault() ?? "";
+            });
+            await guide.RunAsync(text, drawingsStay);
         }
-        finally { session.Shutdown(); perception.StopCapture(); }
-        if (!overlay.HasAnnotations) return;
-        // The hints belong to this window: they go when the user leaves it, presses Escape twice, or after a while.
-        var app = ForegroundTracker.FrontApp?.Pid;
-        clock.Restart();
-        while (!dismissed && clock.Elapsed < drawingsStay && (ForegroundTracker.FrontApp?.Pid is not { } now || now == app)) await Task.Delay(150);
+        finally { panel?.Close(); session.Shutdown(); perception.StopCapture(); }
     }
 
     private Reply Make(string status, string answer, int actions, string? window = null) =>
@@ -141,11 +160,14 @@ internal sealed class Job(Request request) : IAgentUI
         inputTokens += (t.InputTokens ?? 0) + (t.CacheCreationTokens ?? 0);
         cachedTokens += t.CacheReadTokens ?? 0;
         outputTokens += t.OutputTokens ?? 0;
+#if DEBUG
+        Console.Error.WriteLine($"TURN new {t.InputTokens + t.CacheCreationTokens} cached {t.CacheReadTokens} out {t.OutputTokens}");
+#endif
     }
 
     /// <summary>A window that was just opened first has only its frame; asked about that, the model answers from memory.
     /// Waits until two looks in a row find the same number of controls, more than a bare title bar has.</summary>
-    private static async Task SettleAsync(PerceptionEngine perception)
+    internal static async Task SettleAsync(PerceptionEngine perception)
     {
         const int titleBarOnly = 8;
         var clock = Stopwatch.StartNew();
@@ -261,6 +283,25 @@ internal static partial class Desktop
     [LibraryImport("user32.dll")] private static partial uint GetWindowThreadProcessId(nint window, out int pid);
     [LibraryImport("dwmapi.dll")] private static partial int DwmGetWindowAttribute(nint window, int attribute, out int value, int size);
 
+    [LibraryImport("user32.dll")] private static partial nint WindowFromPoint(Pixel p);
+    [LibraryImport("user32.dll")] private static partial nint GetAncestor(nint window, uint which);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] private static extern int GetClassNameW(nint window, [Out] char[] name, int max);
+    [StructLayout(LayoutKind.Sequential)] private readonly record struct Pixel(int X, int Y);
+
+    /// <summary>Whether a point is on this window, or on a menu or dialog of the same program. The taskbar is Explorer's as well, and doesn't count.</summary>
+    public static bool IsOver(PointD p, nint window)
+    {
+        const uint root = 2;
+        var hit = GetAncestor(WindowFromPoint(new((int)p.X, (int)p.Y)), root);
+        if (hit == 0) return false;
+        if (hit == window) return true;
+        var name = new char[64];
+        if (new string(name, 0, GetClassNameW(hit, name, name.Length)).EndsWith("TrayWnd", StringComparison.Ordinal)) return false;
+        GetWindowThreadProcessId(hit, out int one);
+        GetWindowThreadProcessId(window, out int other);
+        return one == other;
+    }
+
     /// <summary>The frontmost ordinary window of a process that passes, in the order they were last used.</summary>
     public static nint? FirstWindow(Func<int, bool> accept)
     {
@@ -291,7 +332,13 @@ internal sealed class Counting : IModelSession
     public Action<string?>? TerminationHandler { get; set; }
     public bool IsRunning => inner.IsRunning;
     public void Start() => inner.Start();
-    public void Send(string text, byte[]? imageJpeg, MessagePriority? priority) => inner.Send(text, imageJpeg, priority);
+    public void Send(string text, byte[]? imageJpeg, MessagePriority? priority)
+    {
+#if DEBUG
+        Console.Error.WriteLine($"SEND {text}\n[image: {imageJpeg?.Length ?? 0}]");
+#endif
+        inner.Send(text, imageJpeg, priority);
+    }
     public void Interrupt() => inner.Interrupt();
     public void Restart(ModelLaunchConfig? config) => inner.Restart(config);
     public void Shutdown() => inner.Shutdown();
