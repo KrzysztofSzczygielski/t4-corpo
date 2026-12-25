@@ -405,7 +405,8 @@ const LOCAL_SYNTHESIS_MODELS: readonly LocalModel[] = [
       size: 312_785_732,
       sha256: "7a44c47d1f387e4fb163e2eed9615b58470c77e26ac8b2b1a6be49dfb8670899",
     },
-    appliesSpeed: true,
+    // At 2 the model skips words, so players speed it up instead.
+    appliesSpeed: false,
     voices: ["F1", "F2", "F3", "F4", "F5", "M1", "M2", "M3", "M4", "M5"].map((id) => ({ id })),
     // From the model card.
     languages: [

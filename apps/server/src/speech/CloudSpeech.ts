@@ -497,7 +497,8 @@ export const layer = Layer.effect(
                 text: input.text,
                 voice_id: input.voice || "eve",
                 language: input.language,
-                speed: input.speed,
+                // xAI accepts at most 1.5.
+                speed: Math.min(input.speed, 1.5),
                 // PCM, so the words can be timed from it; encoded to MP3 here.
                 output_format: { codec: "pcm", sample_rate: XAI_SPEECH_RATE },
               }),
