@@ -282,3 +282,19 @@ it("has every word in the draft when the recording ends in the middle of a click
   await composer.stop();
   expect(composer.draft()).toBe("Spotkanie w biurze.");
 });
+
+it("goes on with the next words after an edit in a window that draws no frames", async () => {
+  await using composer = await dictateInto("");
+  await composer.hear("Spotkanie we wtorek");
+  // What a covered or minimized window does.
+  const frames = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(0);
+  try {
+    await composer.press("{Control>}{Backspace}{/Control}");
+    expect(composer.draft().trimEnd()).toBe("Spotkanie we");
+    await composer.hear("czwartek");
+    expect(composer.recording.passages).toBe(1);
+    expect(composer.recording.getShown()).toBe("czwartek");
+  } finally {
+    frames.mockRestore();
+  }
+});

@@ -228,6 +228,8 @@ function isAfterWords(view: EditorView, { clientX, clientY }: PointerEvent): boo
 const POINTER_REST_MS = 500;
 /** The editor is told of a caret within a frame or two. It ignores some, such as on a chip. */
 const CARET_WAIT_MS = 200;
+/** A covered or minimized window draws no frames, and the words said there must not wait for them. */
+const NO_FRAMES_MS = CARET_WAIT_MS + 50;
 
 /**
  * Lets the draft be edited while words are said into it. The words heard so far are only drawn at
@@ -254,6 +256,7 @@ export class ComposerDictation implements DictatedWordsEditor {
   private restUntil = 0;
   private restTimer: ReturnType<typeof setTimeout> | undefined;
   private frame = 0;
+  private frameTimer: ReturnType<typeof setTimeout> | undefined;
 
   readonly connect = (words: DictatedWords): void => {
     this.words = words;
@@ -294,7 +297,7 @@ export class ComposerDictation implements DictatedWordsEditor {
     return () => {
       listeners.abort();
       editor.off("transaction", this.follow);
-      cancelAnimationFrame(this.frame);
+      this.cancelFinish();
       if (this.touched) this.words?.release(true);
       this.flush(false);
       this.touched = this.editor = this.last = null;
@@ -365,12 +368,22 @@ export class ComposerDictation implements DictatedWordsEditor {
     this.touched = { passage: held.passage, before, placed: editor.state };
   }
 
+  private cancelFinish(): void {
+    cancelAnimationFrame(this.frame);
+    clearTimeout(this.frameTimer);
+  }
+
   /** What a key or a click does to the draft is there two frames later. */
   private readonly finishSoon = (): void => {
-    cancelAnimationFrame(this.frame);
+    this.cancelFinish();
+    const finish = () => {
+      this.cancelFinish();
+      this.finishTouch();
+    };
     this.frame = requestAnimationFrame(() => {
-      this.frame = requestAnimationFrame(() => this.finishTouch());
+      this.frame = requestAnimationFrame(finish);
     });
+    this.frameTimer = setTimeout(finish, NO_FRAMES_MS);
   };
 
   private finishTouch(): void {
