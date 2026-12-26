@@ -103,13 +103,9 @@ internal sealed class Job(Request request) : IAgentUI
         using var overlay = new Overlay(settings, new StudioMode(settings));
         var executor = new Limited(new ActionExecutor(perception, overlay, settings, tracker), showOnly);
         var agent = new AgentController(session, perception, executor, this, () => frozen, _ => launch) { LocateCli = _ => Task.FromResult(true) };
-        // It starts while the window comes to the front.
-        agent.Prewarm();
-        Timing.Mark("model starting");
         nint before = Native.GetForegroundWindow();
         if (!await BringForwardAsync())
         {
-            session.Shutdown();
             answer(Make("stuck", error ?? $"Could not bring {request.App ?? "another window"} to the front.", 0));
             return;
         }
@@ -362,7 +358,7 @@ internal sealed class Counting : IModelSession
     public Action<ModelEvent>? EventHandler { get; set; }
     public Action<string?>? TerminationHandler { get; set; }
     public bool IsRunning => inner.IsRunning;
-    public void Start() => inner.Start();
+    public void Start() { Timing.Mark("model starting"); inner.Start(); }
     public void Send(string text, byte[]? imageJpeg, MessagePriority? priority)
     {
         Timing.Mark("sent");
