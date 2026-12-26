@@ -222,7 +222,7 @@ export const ComposerCodeExtension = Code.extend({
   // Code reads left to right inside an Arabic or Hebrew line, and the isolate
   // keeps its punctuation from trading places with the text around it.
   addOptions() {
-    return { ...this.parent!(), HTMLAttributes: { dir: "ltr" } };
+    return { ...this.parent!(), HTMLAttributes: { dir: "ltr", spellcheck: "false" } };
   },
   addProseMirrorPlugins() {
     return [...(this.parent?.() ?? []), codePairCaretPlugin(this.type)];

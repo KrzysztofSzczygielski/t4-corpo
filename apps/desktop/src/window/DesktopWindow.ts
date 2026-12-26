@@ -56,6 +56,13 @@ import { makeQuitShortcutHandler } from "./QuitHold.ts";
 import { copyContextMenuImage } from "./ContextMenuImage.ts";
 import { installMainWindowRemoteRequestHeaderPolicy } from "./RemoteRequestHeaders.ts";
 import { holdBackgroundThrottlingOff } from "./backgroundThrottling.ts";
+import {
+  configureSpellChecking,
+  ENGLISH_DICTIONARY_FILE,
+  mergeSuggestions,
+  POLISH,
+} from "./SpellChecking.ts";
+import { openWindowsSpellSuggestions, type SuggestSpelling } from "./WindowsSpellSuggestions.ts";
 
 const WINDOWS_TITLEBAR_HEIGHT = 40;
 
@@ -690,6 +697,35 @@ export const make = Effect.gen(function* () {
       }
     });
 
+    // T4: loaded ahead of the first right-click. Without it the menu shows Chromium's list.
+    let suggestPolish: SuggestSpelling = () => [];
+    if (environment.platform === "win32") {
+      openWindowsSpellSuggestions(() => import("koffi"), "pl-PL").then(
+        (suggest) => {
+          suggestPolish = suggest;
+        },
+        (error: unknown) =>
+          void runPromise(
+            logWindowWarning("Windows has no Polish spelling suggestions", {
+              error: String(error),
+            }),
+          ),
+      );
+    }
+    const spellingSuggestions = (
+      contents: Electron.WebContents,
+      params: Electron.ContextMenuParams,
+    ): ReadonlyArray<string> => {
+      if (!contents.session.getSpellCheckerLanguages().includes(POLISH)) {
+        return params.dictionarySuggestions.slice(0, 5);
+      }
+      try {
+        return mergeSuggestions(suggestPolish(params.misspelledWord), params.dictionarySuggestions);
+      } catch {
+        return params.dictionarySuggestions.slice(0, 5);
+      }
+    };
+
     const contextMenuContents = new WeakSet<Electron.WebContents>();
     const installContextMenu = (
       ownerWindow: Electron.BrowserWindow,
@@ -719,7 +755,8 @@ export const make = Effect.gen(function* () {
         }
 
         if (params.misspelledWord) {
-          for (const suggestion of params.dictionarySuggestions.slice(0, 5)) {
+          const suggestions = spellingSuggestions(contents, params);
+          for (const suggestion of suggestions) {
             menuTemplate.push({
               label: suggestion,
               click: () => {
@@ -727,7 +764,7 @@ export const make = Effect.gen(function* () {
               },
             });
           }
-          if (params.dictionarySuggestions.length === 0) {
+          if (suggestions.length === 0) {
             menuTemplate.push({ label: m(msg("No suggestions")), enabled: false });
           }
           menuTemplate.push({ type: "separator" });
@@ -848,8 +885,12 @@ export const make = Effect.gen(function* () {
     window.webContents.session.setPermissionRequestHandler((_contents, permission, callback) =>
       callback(permission !== "openExternal"),
     );
-    // T4: Chromium downloads its spelling dictionaries from Google, so the checker stays off.
-    window.webContents.session.setSpellCheckerEnabled(false);
+    configureSpellChecking(window.webContents.session, {
+      platform: environment.platform,
+      englishDictionarySources: environment.resolveResourcePathCandidates(
+        environment.path.join("dictionaries", ENGLISH_DICTIONARY_FILE),
+      ),
+    });
     window.webContents.on("will-navigate", (event, url) => {
       if (
         isSameOriginRendererNavigation({

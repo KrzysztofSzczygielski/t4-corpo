@@ -47,6 +47,7 @@ export function ComposerCodeBlockNodeView({
         <pre className="max-w-full overflow-x-auto px-3 pt-1 pb-2">
           <NodeViewContent<"code">
             as="code"
+            spellCheck={false}
             className="block min-h-[1lh] font-mono whitespace-pre-wrap text-inherit [overflow-wrap:anywhere]"
           />
         </pre>

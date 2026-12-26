@@ -79,6 +79,9 @@ function makeFakeBrowserWindow() {
       availableSpellCheckerLanguages: ["en-GB", "en-US"],
       getSpellCheckerLanguages: vi.fn(() => ["en-US"]),
       setSpellCheckerEnabled: vi.fn(),
+      setSpellCheckerLanguages: vi.fn(),
+      setSpellCheckerDictionaryDownloadURL: vi.fn(),
+      storagePath: null,
       webRequest: {
         onBeforeSendHeaders: vi.fn(),
       },

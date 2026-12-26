@@ -182,6 +182,7 @@ import {
   type AssistantCitationOccurrence,
 } from "./chat/assistantCitationCommentDismissal";
 import { composerCodeBlockHighlight } from "./composerCodeBlockHighlight";
+import { ComposerSpellCheckExtension } from "../composer-spell-check";
 import {
   importPastedComposerText,
   type PastedComposerClipboard,
@@ -1296,6 +1297,7 @@ function createComposerExtensions(richText: boolean) {
     ComposerContextReferenceExtension,
     ComposerChipSelectionExtension,
     ComposerImeSelectAll,
+    ComposerSpellCheckExtension,
     ...(richText
       ? [
           ComposerMarkdownSourceExtension,
@@ -1571,6 +1573,8 @@ function ComposerPromptEditorTiptapInner(
     ),
     "data-testid": "composer-editor",
     "data-composer-rich-text": richText ? "true" : "false",
+    // The page turns spell checking off; the message is the one field that wants it.
+    spellcheck: "true",
     role: "textbox",
     "aria-multiline": "true",
     ...(ariaLabel ? { "aria-label": ariaLabel } : {}),
