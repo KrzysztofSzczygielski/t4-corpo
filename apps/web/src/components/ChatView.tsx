@@ -175,7 +175,10 @@ import {
   useLayoutEffect,
   useRef,
   useState,
+  lazy,
+  Suspense,
 } from "react";
+import { mayBeReadableDocument } from "../speech/documentText";
 import { BackgroundThreadContext } from "./chat/backgroundThread";
 import { WorkspaceMutationIdContext } from "./chat/ChatMarkdownMedia";
 import { useLocation, useNavigate } from "@tanstack/react-router";
@@ -510,6 +513,7 @@ const EMPTY_COMPOSER_BANNER_ITEMS: ReadonlyArray<ComposerBannerStackItem> = [];
 const EMPTY_THREAD_CONTEXTS: ReadonlyArray<ThreadContextRecord> = [];
 const EMPTY_DEADLINES: ReadonlyArray<number> = [];
 
+const DocumentReader = lazy(() => import("./chat/DocumentReader"));
 const EMPTY_PENDING_FILE_SURFACE_IDS: ReadonlySet<string> = new Set();
 
 type ChatViewProps =
@@ -879,6 +883,8 @@ export default function ChatView(props: ChatViewProps) {
     return accepted;
   });
   const [isWorkspaceFileDragActive, setIsWorkspaceFileDragActive] = useState(false);
+  const [isDocumentDragged, setIsDocumentDragged] = useState(false);
+  const [readDocument, setReadDocument] = useState<File | null>(null);
   const [optimisticBlobPreviews] = useState(createOptimisticBlobPreviews);
   const [heldOptimisticUserMessages, setHeldOptimisticUserMessages] = useState(() =>
     emptyOptimisticUserMessages(threadId),
@@ -4121,7 +4127,10 @@ export default function ChatView(props: ChatViewProps) {
     </WorkspaceTitlebarControls>
   );
   const workspaceFileDropHandlers = makeWorkspaceFileDropHandlers({
-    setDragActive: setIsWorkspaceFileDragActive,
+    setDragActive: (active, types) => {
+      setIsWorkspaceFileDragActive(active);
+      if (active) setIsDocumentDragged(types.length === 1 && types.every(mayBeReadableDocument));
+    },
     addFiles: addDroppedFilesToComposer,
     addFolders: addDroppedFoldersToComposer,
     onUnreadyImages: handleUnreadyDroppedImagesStable,
@@ -4232,7 +4241,23 @@ export default function ChatView(props: ChatViewProps) {
             onDrop={workspaceFileDropHandlers.onDrop}
           >
             <ThreadFind stepRef={findStepRef} onClose={focusComposerStable} />
-            {isWorkspaceFileDragActive ? <WorkspaceFileDropOverlay /> : null}
+            {isWorkspaceFileDragActive ? (
+              <WorkspaceFileDropOverlay
+                {...(isDocumentDragged
+                  ? {
+                      onReadAloud: (file: File) => {
+                        setIsWorkspaceFileDragActive(false);
+                        setReadDocument(file);
+                      },
+                    }
+                  : {})}
+              />
+            ) : null}
+            {readDocument ? (
+              <Suspense fallback={null}>
+                <DocumentReader file={readDocument} onClose={() => setReadDocument(null)} />
+              </Suspense>
+            ) : null}
             <ChatBannerLane
               environmentId={activeThread.environmentId}
               providerStatus={visibleProviderStatus}

@@ -18,7 +18,8 @@ interface WorkspaceFileDragEvent {
 }
 
 interface WorkspaceFileDropHost {
-  setDragActive(active: boolean): void;
+  /** `types` are the MIME types of the dragged files, as far as the system knows them. */
+  setDragActive(active: boolean, types: ReadonlyArray<string>): void;
   addFiles(files: File[]): void;
   addFolders(folders: File[]): void;
   onUnreadyImages?: (count: number) => void;
@@ -27,6 +28,11 @@ interface WorkspaceFileDropHost {
 function isFileDrag(event: WorkspaceFileDragEvent): boolean {
   return event.dataTransfer.types.includes("Files");
 }
+
+const draggedTypes = (event: WorkspaceFileDragEvent) =>
+  Array.from(event.dataTransfer.items ?? [])
+    .filter((item) => item.kind === "file")
+    .map((item) => item.type ?? "");
 
 function movedWithinDropTarget(event: WorkspaceFileDragEvent): boolean {
   return event.relatedTarget !== null && event.currentTarget.contains(event.relatedTarget as Node);
@@ -68,24 +74,24 @@ export function makeWorkspaceFileDropHandlers(host: WorkspaceFileDropHost) {
       if (!isFileDrag(event)) return;
       event.preventDefault();
       if (movedWithinDropTarget(event)) return;
-      host.setDragActive(true);
+      host.setDragActive(true, draggedTypes(event));
     },
     onDragOver(event: WorkspaceFileDragEvent) {
       if (!isFileDrag(event)) return;
       event.preventDefault();
       event.dataTransfer.dropEffect = "copy";
-      host.setDragActive(true);
+      host.setDragActive(true, draggedTypes(event));
     },
     onDragLeave(event: WorkspaceFileDragEvent) {
       if (!isFileDrag(event)) return;
       event.preventDefault();
       if (movedWithinDropTarget(event)) return;
-      host.setDragActive(false);
+      host.setDragActive(false, []);
     },
     onDrop(event: WorkspaceFileDragEvent) {
       if (!isFileDrag(event)) return;
       event.preventDefault();
-      host.setDragActive(false);
+      host.setDragActive(false, []);
       const { files, folders, unreadyImages } = splitTransferredFiles(event.dataTransfer);
       if (files.length > 0) host.addFiles(files);
       if (folders.length > 0) host.addFolders(folders);

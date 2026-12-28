@@ -28,8 +28,8 @@ const HOVER_HOLD_MS = 1_500;
 const FOLLOW_BAND = { top: 0.05, bottom: 0.8, target: 0.4 };
 /** After a reading the view waits this long for the next one before it leaves the last word. */
 const LET_GO_MS = 500;
-/** The scroll element of a timeline. */
-const TIMELINE_SELECTOR = ".messages-timeline-scroll";
+/** The scroll element of a timeline, or of a document that is read. */
+const TIMELINE_SELECTOR = ".messages-timeline-scroll, [data-read-aloud-scroll]";
 /** The elements read aloud as one block each; matches `rehypeSpeechOffsets`. */
 const SPEECH_BLOCK_SELECTOR = "p, li, h1, h2, h3, h4, h5, h6, tr, pre";
 /** Elements that keep their own clicks: links, controls, code blocks, and math. */

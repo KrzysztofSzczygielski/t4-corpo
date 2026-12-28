@@ -539,7 +539,7 @@ export function createReadAloudController(
     readonly id: string;
     readonly markdown: string;
     readonly settings: ReadAloudSettings;
-    readonly words: ReadAloudWords;
+    readonly speech: ReadAloudSpeech;
   } | null = null;
   // Counts starts and user stops, so a start still waiting for its words knows it was superseded.
   let requests = 0;
@@ -616,11 +616,18 @@ export function createReadAloudController(
     resumeAt?: number,
   ) => {
     const request = ++requests;
-    const pendingWords = wordsFor(markdown);
+    // A move within what is read keeps its speech, which takes long to make from a long document.
+    const known =
+      reading?.id === id &&
+      reading.markdown === markdown &&
+      reading.settings.skipCodeBlocks === settings.skipCodeBlocks
+        ? reading.speech
+        : null;
+    const pendingWords = known ? {} : wordsFor(markdown);
     const words = pendingWords instanceof Promise ? await pendingWords : pendingWords;
     if (request !== requests) return;
     opened = request;
-    const speech = readAloudSpeech(markdown, settings.skipCodeBlocks, words);
+    const speech = known ?? readAloudSpeech(markdown, settings.skipCodeBlocks, words);
     const offset =
       from === undefined
         ? 0
@@ -633,7 +640,7 @@ export function createReadAloudController(
     const startPaused = resumeAt !== undefined && paused;
     release();
     if (settings.provider === "off") return;
-    reading = { id, markdown, settings, words };
+    reading = { id, markdown, settings, speech };
     // Environments make speech picked up mid-sentence from the sentence's start, for context.
     // Platform engines cannot start partway into their audio, so they start at the word.
     const leadIn =
@@ -864,12 +871,7 @@ export function createReadAloudController(
      */
     seek(id: string, from: number) {
       if (!reading || !isReading(id)) return null;
-      const speech = readAloudSpeech(
-        reading.markdown,
-        reading.settings.skipCodeBlocks,
-        reading.words,
-      );
-      const at = spokenWordStart(speech, from);
+      const at = spokenWordStart(reading.speech, from);
       if (at === undefined) return null;
       steppedTo = null;
       if (at >= chunkFrom && at < chunkEnd && playback?.seek?.(at - chunkStart))
@@ -882,8 +884,7 @@ export function createReadAloudController(
      */
     step(direction: "back" | "next") {
       if (!reading || !isReading(reading.id)) return null;
-      const { id, markdown, settings, words } = reading;
-      const speech = readAloudSpeech(markdown, settings.skipCodeBlocks, words);
+      const { id, markdown, settings, speech } = reading;
       const starts = readAloudSentenceStarts(speech);
       const now = steppedTo ?? spokenAt;
       const current = starts.findLastIndex((start) => start <= now);
@@ -918,12 +919,7 @@ export function createReadAloudController(
         playback.setSpeed(speed);
         return Promise.resolve();
       }
-      const speech = readAloudSpeech(
-        current.markdown,
-        current.settings.skipCodeBlocks,
-        current.words,
-      );
-      const from = speech.sources.slice(spokenAt).find((source) => source >= 0);
+      const from = current.speech.sources.slice(spokenAt).find((source) => source >= 0);
       return from === undefined
         ? null
         : start(current.id, current.markdown, reading.settings, from, true, spokenAt);

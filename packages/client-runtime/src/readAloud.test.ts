@@ -302,15 +302,14 @@ it("keeps a reading paused or resumed as it is when a speed change reads it agai
 
   const pausedRestart = restarted();
   const paused = controller.setSpeed(1.5);
-  maths[1]!.resolve((tex) => tex);
   expect(await pausedRestart).toBe("paused");
 
-  // A resume while the new reading waits for its words wins over the pause it started from.
-  const resumedRestart = restarted();
+  // A resume while the new reading gets its speech wins over the pause it started from.
   const resumed = controller.setSpeed(2);
   await controller.resume();
-  maths[2]!.resolve((tex) => tex);
-  expect(await resumedRestart).toBe("loading");
+  await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
+  // The same reply keeps the words it was started with.
+  expect(maths).toHaveLength(1);
   controller.stop();
   await Promise.all([run, paused, resumed]);
 });
