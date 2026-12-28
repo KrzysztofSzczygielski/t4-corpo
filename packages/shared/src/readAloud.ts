@@ -592,6 +592,14 @@ function blockSentences(text: string): ReadAloudTextRange[] {
   return starts.map((start, index) => ({ start, end: starts[index + 1] ?? text.length }));
 }
 
+/** Where each sentence of the speech starts, in its spoken text; a block starts a new one. */
+export const readAloudSentenceStarts = (speech: ReadAloudSpeech) =>
+  speech.blocks.flatMap((block) =>
+    blockSentences(speech.text.slice(block.spokenStart, block.spokenEnd)).map(
+      (sentence) => block.spokenStart + sentence.start,
+    ),
+  );
+
 type BlockEdges = {
   readonly block: ReadAloudPosition["block"];
   readonly sentences: ReadonlyArray<ReadAloudTextRange & { edges?: ReadAloudPosition["sentence"] }>;

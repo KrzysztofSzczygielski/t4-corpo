@@ -649,6 +649,86 @@ it("seeks to a picked word in the audio when its time is known, else reads from 
   }
 });
 
+it("steps between sentences, keeps a pause, and counts quick steps from where the last one went", async () => {
+  const markdown =
+    "One is short. Two is np. a somewhat longer sentence to read.\n\n- Three.\n- Four.";
+  const texts: string[] = [];
+  const seeks: number[] = [];
+  let seekable = true;
+  let say: (word: SpokenWord | null) => void = () => {};
+  const controller = createReadAloudController(async (text) => {
+    texts.push(text);
+    const finished = deferred<void>();
+    return {
+      play: async () => {},
+      pause: () => {},
+      stop: () => finished.resolve(),
+      finished: finished.promise,
+      words: (listener) => {
+        say = listener;
+        return () => {};
+      },
+      seek: (at) => {
+        if (seekable) seeks.push(at);
+        return seekable;
+      },
+    };
+  });
+  const settings = { ...DEFAULT_READ_ALOUD_SETTINGS, provider: "local" as const };
+  expect(controller.step("next")).toBeNull();
+  void controller.start("1", markdown, settings);
+  await vi.waitFor(() => expect(controller.getSnapshot().status).toBe("playing"));
+  const spoken = texts[0]!;
+  const at = (word: string) => ({
+    start: spoken.indexOf(word),
+    end: spoken.indexOf(word) + word.length,
+  });
+  const shown = () => {
+    const word = controller.getHighlight()?.word;
+    return word && markdown.slice(word.start, word.end);
+  };
+
+  say(at("One"));
+  void controller.step("next");
+  expect(seeks).toEqual([at("Two").start]);
+  expect(shown()).toBe("Two");
+  // The sound still on its way out does not pull the light back, nor count for the next step.
+  say(at("short."));
+  expect(shown()).toBe("Two");
+  void controller.step("next");
+  expect(seeks.at(-1)).toBe(at("Three").start);
+  void controller.step("back");
+  expect(seeks.at(-1)).toBe(at("Two").start);
+
+  // Well into a sentence, back repeats it first.
+  say(at("Two"));
+  say(at("read."));
+  void controller.step("back");
+  expect(seeks.at(-1)).toBe(at("Two").start);
+  void controller.step("back");
+  void controller.step("back");
+  expect(seeks.at(-1)).toBe(0);
+
+  // A sentence whose time has not arrived is read again from there, still paused.
+  controller.pause();
+  seekable = false;
+  void controller.step("next");
+  await vi.waitFor(() => expect(texts).toHaveLength(2));
+  expect(texts[1]).toBe(spoken.slice(at("Two").start));
+  expect(controller.getSnapshot().status).toBe("paused");
+  expect(shown()).toBe("Two");
+
+  // The last sentence has none after it.
+  void controller.step("next");
+  await vi.waitFor(() => expect(texts).toHaveLength(3));
+  void controller.step("next");
+  await vi.waitFor(() => expect(texts).toHaveLength(4));
+  expect(texts[3]).toBe("Four.");
+  expect(controller.step("next")).toBeNull();
+  expect(controller.getSnapshot()).toMatchObject({ id: "1", status: "paused" });
+  controller.stop();
+});
+
 it("reads a speed change made while speech is prepared from where that speech starts", async () => {
   const calls: Array<{ text: string; speed: number; from: number | undefined }> = [];
   const prepared: Array<ReturnType<typeof deferred<SpeechPlayback>>> = [];

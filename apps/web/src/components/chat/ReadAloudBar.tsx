@@ -10,6 +10,8 @@ import {
   PauseIcon,
   PlayIcon,
   PlusIcon,
+  SkipBackIcon,
+  SkipForwardIcon,
   SquareIcon,
 } from "lucide-react";
 import { useFormattingLocale } from "~/i18n/I18nProvider";
@@ -63,18 +65,6 @@ export function ReadAloudBar() {
       <ComposerBanner.Root role="toolbar" aria-label={gt`Read aloud`}>
         <ComposerBanner.Row>
           <ComposerBanner.Content className="gap-1.5">
-            <BarButton
-              label={toggle}
-              onClick={() =>
-                paused ? void readAloudController.resume() : readAloudController.pause()
-              }
-            >
-              {paused ? (
-                <PlayIcon className="fill-current" />
-              ) : (
-                <PauseIcon className="fill-current" />
-              )}
-            </BarButton>
             {/* Trimmed to its capitals, so centering lines the letters up with the icon, not the line box. */}
             <span className="min-w-0 truncate py-1 font-medium [text-box:trim-both_cap_alphabetic]">
               {state.status === "loading"
@@ -132,6 +122,30 @@ export function ReadAloudBar() {
                 </SelectPopup>
               </Select>
             </div>
+            <BarButton
+              label={gt`Previous sentence`}
+              onClick={() => void readAloudController.step("back")}
+            >
+              <SkipBackIcon className="fill-current" />
+            </BarButton>
+            <BarButton
+              label={toggle}
+              onClick={() =>
+                paused ? void readAloudController.resume() : readAloudController.pause()
+              }
+            >
+              {paused ? (
+                <PlayIcon className="fill-current" />
+              ) : (
+                <PauseIcon className="fill-current" />
+              )}
+            </BarButton>
+            <BarButton
+              label={gt`Next sentence`}
+              onClick={() => void readAloudController.step("next")}
+            >
+              <SkipForwardIcon className="fill-current" />
+            </BarButton>
             <BarButton label={gt`Stop reading`} onClick={() => readAloudController.stop()}>
               <SquareIcon className="fill-current" />
             </BarButton>

@@ -22,6 +22,7 @@ import {
   readAloudBlockFrom,
   readAloudPosition,
   readAloudSentenceStart,
+  readAloudSentenceStarts,
   readAloudSpeech,
   smoothReadAloudLevel,
   splitReadAloudSpans,
@@ -418,6 +419,9 @@ export function createEnvironmentReadAloud(options: {
   };
 }
 
+// Further into its sentence than this, a step back repeats the sentence rather than leaving it.
+const STEP_BACK_REPEATS_CHARS = 30;
+
 /** Where in the speech the word at or after markdown offset `from` starts. */
 function spokenWordStart(speech: ReadAloudSpeech, from: number, resumeAt?: number) {
   // A hard chunk split can fall inside a word. Looking it up in the whole reply would
@@ -485,6 +489,9 @@ export function createReadAloudController(
   let chunkFrom = 0;
   let chunkEnd = 0;
   let spokenAt = 0;
+  // Where a step to another sentence went, until that is heard: the next step counts from there,
+  // and the last words of what it left are not shown.
+  let steppedTo: number | null = null;
   const levelListeners = new Set<(level: number) => void>();
   let unlevel: (() => void) | null = null;
   let resumePending: (() => void) | null = null;
@@ -655,6 +662,7 @@ export function createReadAloudController(
         );
         publish({ id, status: paused ? "paused" : "loading" });
         spokenAt = chunk.start + from;
+        if (steppedTo !== null && spokenAt > steppedTo) steppedTo = null;
         // Marks where reading begins right away. System voices may never report a word to move on to.
         if (settings.provider !== "system") {
           const first = spokenWordAt(speech.text, spokenAt);
@@ -672,6 +680,10 @@ export function createReadAloudController(
         chunkEnd = chunk.start + chunk.text.length;
         if (next.words)
           unfollow = next.words((word) => {
+            if (steppedTo !== null) {
+              if (!word || chunk.start + word.end <= steppedTo) return;
+              steppedTo = null;
+            }
             if (word) spokenAt = chunk.start + word.start;
             const position =
               word && readAloudPosition(speech, chunk.start + word.start, chunk.start + word.end);
@@ -724,6 +736,7 @@ export function createReadAloudController(
   };
   const start = (...reply: Parameters<typeof read>) => {
     unasked = null;
+    steppedTo = null;
     return readInTurn(...reply);
   };
   const isReading = (id: string) =>
@@ -858,9 +871,43 @@ export function createReadAloudController(
       );
       const at = spokenWordStart(speech, from);
       if (at === undefined) return null;
+      steppedTo = null;
       if (at >= chunkFrom && at < chunkEnd && playback?.seek?.(at - chunkStart))
         return Promise.resolve();
       return start(id, reading.markdown, reading.settings, from, true);
+    },
+    /**
+     * Moves to the sentence before or after the one being read, and stays paused if it is. Back
+     * repeats a sentence that is well under way; past the last one comes the next waiting reply.
+     */
+    step(direction: "back" | "next") {
+      if (!reading || !isReading(reading.id)) return null;
+      const { id, markdown, settings, words } = reading;
+      const speech = readAloudSpeech(markdown, settings.skipCodeBlocks, words);
+      const starts = readAloudSentenceStarts(speech);
+      const now = steppedTo ?? spokenAt;
+      const current = starts.findLastIndex((start) => start <= now);
+      const repeats = now - (starts[current] ?? now) > STEP_BACK_REPEATS_CHARS;
+      const to =
+        starts[direction === "next" ? current + 1 : Math.max(0, current - (repeats ? 0 : 1))];
+      if (to === undefined) {
+        if (waiting.length) controller.leave((other) => other === id);
+        return null;
+      }
+      steppedTo = to;
+      if (to >= chunkFrom && to < chunkEnd && playback?.seek?.(to - chunkStart)) {
+        const first = spokenWordAt(speech.text, to);
+        const position = readAloudPosition(speech, first.start, first.end);
+        if (steppedTo !== null && position) publishHighlight({ id, spoken: false, ...position });
+        return Promise.resolve();
+      }
+      const from = speech.sources.slice(to).find((source) => source >= 0);
+      if (from === undefined) return null;
+      const isUnasked = unasked === id;
+      const read = start(id, markdown, settings, from, true, to);
+      steppedTo = to;
+      if (isUnasked) unasked = id;
+      return read;
     },
     /** Reads on at `speed`; players that cannot change rate read again from the current word. */
     setSpeed(speed: number) {
